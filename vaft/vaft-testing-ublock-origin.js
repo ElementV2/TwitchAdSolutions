@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 820;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 821;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -538,6 +538,7 @@ twitch-videoad.js text/javascript
                     ${noteBackupCommit.toString()}
                     ${describeReleaseJump.toString()}
                     ${describeBackupSwitch.toString()}
+                    ${allowHeldRecheckRound.toString()}
                     ${markSourceSwitch.toString()}
                     ${describeLiveSequenceRenumber.toString()}
                     ${noteSignedOutBackupFailure.toString()}
@@ -2195,6 +2196,16 @@ twitch-videoad.js text/javascript
         }
         return inserted > 0 ? lines.join('\n') : textStr;
     }
+    // Whether a round of the held-session recheck may start: at most 2 in any second. A player stalled on a blanked ad can ask
+    // for its playlist over 10 times a second, and each poll rechecked up to 4 sessions: 1820 requests in 34s on 2026-12-30.
+    // Serialized into the worker blob.
+    function allowHeldRecheckRound(held, now) {
+        const recent = (held.rounds || []).filter((t) => now - t < 1000);
+        const allowed = recent.length < 2;
+        if (allowed) { recent.push(now); }
+        held.rounds = recent;
+        return allowed;
+    }
     function describeBackupSwitch(mainText, backupText) {
         // How a backup's segment numbering lines up with main's, by Twitch's clock (PROGRAM-DATE-TIME): the player goes on
         // by number, so an offset means it skips or repeats that many segments. Measured on main's newest listed segment,
@@ -3187,13 +3198,16 @@ twitch-videoad.js text/javascript
             // advancing MEDIA-SEQUENCE, the same rule upstream uses, so one stale or cached answer cannot
             // select it. At most 4 are fetched, in parallel with a 3s timeout, so a held poll waits on the
             // slowest of them only. A failed fetch (an expired token) drops that session.
+            if (streamInfo.HeldSessionRecheck) {
+                streamInfo.HeldSessionRecheck.resting = !allowHeldRecheckRound(streamInfo.HeldSessionRecheck, Date.now());
+            }
             const heldRecheck = streamInfo.HeldSessionRecheck;
             let heldServedType = '', heldServedMaster = '';
             // Also while main is held (68.5.134 / 715.0.95): that hold is set by one backup's numbering, and the other
             // sessions found ad-laden may share main's numbering and end their ad sooner (2026-12-09, aspen: autoplay
             // numbered from 183 held main, while full-quality sessions numbered in line with it ended 8.5-14.5s first).
             // A rechecked session still faces the numbering check below.
-            if ((holdingLastResort || streamInfo.MainHeldForAdsAt > 0) && heldRecheck && (!backupM3u8 || backupCommitHasAds) && !isEnhanced) {
+            if ((holdingLastResort || streamInfo.MainHeldForAdsAt > 0) && heldRecheck && (!backupM3u8 || backupCommitHasAds) && !isEnhanced && !heldRecheck.resting) {
                 // A session one look into confirming goes first, then the one looked at longest ago, so every session
                 // is seen within a couple of polls rather than the same 4 every time (upstream orders them so too).
                 const heldCandidates = [...heldRecheck.sessions].filter((entry) => !holdingLastResort || entry[0] !== streamInfo.LastCommittedBackupPlayerType)
@@ -4224,6 +4238,10 @@ twitch-videoad.js text/javascript
                             // resume chain (play() mid-buffering) or use up one of its strikes (68.5.121).
                             return;
                         }
+                        if (isPlayerEndedInAdBreak()) {
+                            // Twitch's player gave up on the blanked ad: the end-of-break reload restarts it.
+                            return;
+                        }
                         if (isDocumentHidden() && !DisableBackgroundResume) {
                             // A hidden-tab pause can't be the player's pause button — it's Twitch
                             // pausing a background tab at ad time (issue #255), not user intent.
@@ -4989,6 +5007,17 @@ twitch-videoad.js text/javascript
             const p = playerForMonitoringBuffering && playerForMonitoringBuffering.player;
             return !!p && typeof p.getState === 'function' && typeof p.isPaused === 'function'
                 && p.getState() === 'Buffering' && p.isPaused() === false;
+        } catch {
+            return false;
+        }
+    }
+    // Twitch's player can stop on a blanked ad as if the stream had ended (2026-12-30: state Ended at playhead 2.0s, paused by
+    // its own code). Recorded as the viewer's pause, that skipped the end-of-break reload and the stream stayed stopped. A
+    // viewer's pause never puts the player in Ended. Main scope; reads the last monitor tick's player; never throws.
+    function isPlayerEndedInAdBreak() {
+        try {
+            const p = playerForMonitoringBuffering && playerForMonitoringBuffering.player;
+            return !!playerBufferState.inAdBreak && !!p && typeof p.getState === 'function' && p.getState() === 'Ended';
         } catch {
             return false;
         }

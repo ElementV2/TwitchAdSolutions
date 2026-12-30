@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 231;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 232;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -483,6 +483,7 @@ twitch-videoad.js text/javascript
                     ${describeReleaseJump.toString()}
                     ${describeBackupSwitch.toString()}
                     ${renumberBackupPlaylist.toString()}
+                    ${allowHeldRecheckRound.toString()}
                     ${noteSignedOutBackupFailure.toString()}
                     ${fetchWithTimeout.toString()}
                     ${removeClientSideAdSlotMarkers.toString()}
@@ -2096,6 +2097,16 @@ twitch-videoad.js text/javascript
         }
         return { text: out.join('\n'), offset: offset };
     }
+    // Whether a round of the held-session recheck may start: at most 2 in any second. A player stalled on a blanked ad can ask
+    // for its playlist over 10 times a second, and each poll rechecked up to 4 sessions: 1820 requests in 34s on 2026-12-30.
+    // Serialized into the worker blob.
+    function allowHeldRecheckRound(held, now) {
+        const recent = (held.rounds || []).filter((t) => now - t < 1000);
+        const allowed = recent.length < 2;
+        if (allowed) { recent.push(now); }
+        held.rounds = recent;
+        return allowed;
+    }
     function describeBackupSwitch(mainText, backupText) {
         // How a backup's segment numbering lines up with main's, by Twitch's clock (PROGRAM-DATE-TIME): the player goes on
         // by number, so an offset means it skips or repeats that many segments. Measured on main's newest listed segment,
@@ -3100,13 +3111,16 @@ twitch-videoad.js text/javascript
             // advancing MEDIA-SEQUENCE, the same rule upstream uses, so one stale or cached answer cannot
             // select it. At most 4 are fetched, in parallel with a 3s timeout, so a held poll waits on the
             // slowest of them only. A failed fetch (an expired token) drops that session.
+            if (streamInfo.HeldSessionRecheck) {
+                streamInfo.HeldSessionRecheck.resting = !allowHeldRecheckRound(streamInfo.HeldSessionRecheck, Date.now());
+            }
             const heldRecheck = streamInfo.HeldSessionRecheck;
             let heldServedType = '', heldServedMaster = '';
             // Also while main is held (68.5.134 / 715.0.95): that hold is set by one backup's numbering, and the other
             // sessions found ad-laden may share main's numbering and end their ad sooner (2026-12-09, aspen: autoplay
             // numbered from 183 held main, while full-quality sessions numbered in line with it ended 8.5-14.5s first).
             // A rechecked session still faces the numbering check below.
-            if ((holdingLastResort || streamInfo.MainHeldForAdsAt > 0) && heldRecheck && (!backupM3u8 || backupCommitHasAds) && !isEnhanced) {
+            if ((holdingLastResort || streamInfo.MainHeldForAdsAt > 0) && heldRecheck && (!backupM3u8 || backupCommitHasAds) && !isEnhanced && !heldRecheck.resting) {
                 // A session one look into confirming goes first, then the one looked at longest ago, so every session
                 // is seen within a couple of polls rather than the same 4 every time (upstream orders them so too).
                 const heldCandidates = [...heldRecheck.sessions].filter((entry) => !holdingLastResort || entry[0] !== streamInfo.LastCommittedBackupPlayerType)
@@ -4127,6 +4141,10 @@ twitch-videoad.js text/javascript
                             // resume chain (play() mid-buffering) or use up one of its strikes (68.5.121).
                             return;
                         }
+                        if (isPlayerEndedInAdBreak()) {
+                            // Twitch's player gave up on the blanked ad: the end-of-break reload restarts it.
+                            return;
+                        }
                         if (isDocumentHidden() && !DisableBackgroundResume) {
                             // A hidden-tab pause can't be the player's pause button — it's Twitch
                             // pausing a background tab at ad time (issue #255), not user intent.
@@ -4868,6 +4886,17 @@ twitch-videoad.js text/javascript
             return false;
         }
     }
+    // Twitch's player can stop on a blanked ad as if the stream had ended (2026-12-30: state Ended at playhead 2.0s, paused by
+    // its own code). Recorded as the viewer's pause, that skipped the end-of-break reload and the stream stayed stopped. A
+    // viewer's pause never puts the player in Ended. Main scope; reads the last monitor tick's player; never throws.
+    function isPlayerEndedInAdBreak() {
+        try {
+            const p = playerForMonitoringBuffering && playerForMonitoringBuffering.player;
+            return !!playerBufferState.inAdBreak && !!p && typeof p.getState === 'function' && p.getState() === 'Ended';
+        } catch {
+            return false;
+        }
+    }
     // Log-only: every pause of the player's <video> that vaft did not cause, and the play that ends
     // it. Field logs (2026-12-07, release v193 and v194) reported a stopped stream with no vaft line;
     // those were freezes (see noteFrozenPicture), but a real pause was equally invisible: nothing
@@ -5436,6 +5465,8 @@ twitch-videoad.js text/javascript
             }
             // stoppedPlayer: checkStoppedAfterStallFix saw a player stopped after our own pause/play, not paused by the viewer,
             // and only its reload goes ahead here.
+            // A player in Ended was stopped by Twitch's own code (see isPlayerEndedInAdBreak): only a reload restarts it.
+            stoppedPlayer = stoppedPlayer || (isReload && player.getState?.() === 'Ended');
             if (!stoppedPlayer) {
                 // If WE recently called pause/play and player is still paused, retry play (stuck from autoplay policy or ad-state interference)
                 if (playerBufferState.weJustPaused && (Date.now() - playerBufferState.weJustPaused) < 10000) {

@@ -7445,6 +7445,49 @@ function testingLiveSequenceRenumber() {
     }
 }
 
+{
+    console.log('--- a player Twitch stopped in the Ended state during an ad is not a user pause ---');
+    for (const file of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
+        const ended = (state, inAdBreak) => new Function('playerForMonitoringBuffering', 'playerBufferState', extractFunction(file, 'isPlayerEndedInAdBreak') + '\nreturn isPlayerEndedInAdBreak();')(
+            state === null ? null : { player: { getState: () => { if (state === 'throw') { throw new Error('x'); } return state; } } }, { inAdBreak });
+        check(file + ': Ended during a break only; never throws', () => {
+            assert.strictEqual(ended('Ended', true), true);
+            for (const [st, br] of [['Ended', false], ['Idle', true], ['Playing', true], ['Buffering', true], [null, true], ['throw', true]]) { assert.strictEqual(ended(st, br), false, st + ' ' + br); }
+        });
+        check(file + ': the pause listener returns before recording user intent', () => {
+            const hook = read(file).split("video.addEventListener('pause', () => {")[1].split("video.addEventListener('play'")[0];
+            const at = hook.search(/if \(isPlayerEndedInAdBreak\(\)\) \{[^}]*return;\s*\}/);
+            assert.ok(at !== -1 && at < hook.indexOf('playerBufferState.userPauseIntent = true'));
+        });
+        // doTwitchPlayerTask up to the point where it either gave up on a paused player or went on.
+        const task = (state, intent, reload) => {
+            const src = extractFunction(file, 'doTwitchPlayerTask');
+            const cut = src.indexOf('        if (!wasPaused) {');
+            assert.ok(cut !== -1);
+            const body = src.slice(0, cut) + '        return "went on";\n    }';
+            const player = { isPaused: () => true, getState: () => state, play: () => {} };
+            return new Function('getPlayerAndState', 'playerBufferState', 'console', body + '\nreturn doTwitchPlayerTask(' + !reload + ', ' + reload + ');')(
+                () => ({ player, state: {} }), { userPauseIntent: intent, loggedPauseIntent: false, weJustPaused: 0 }, { log: () => {} });
+        };
+        check(file + ': the end-of-break reload restarts an Ended player', () => assert.strictEqual(task('Ended', false, true), 'went on'));
+        check(file + ': a pause by the viewer is still respected, and pause/play is unchanged', () => {
+            assert.strictEqual(task('Idle', true, true), undefined);
+            assert.strictEqual(task('Ended', true, true), undefined);
+            assert.strictEqual(task('Idle', false, true), undefined);
+            assert.strictEqual(task('Ended', false, false), undefined);
+        });
+        check(file + ': held sessions are rechecked at most 2 rounds a second (1820 checks in 34s on 2026-12-30)', () => {
+            const allow = new Function('return ' + extractFunction(file, 'allowHeldRecheckRound').trim())();
+            const held = {};
+            let rounds = 0;
+            for (let ms = 0; ms < 34000; ms += 75) { if (allow(held, 1e12 + ms)) { rounds++; } }
+            assert.ok(rounds >= 60 && rounds <= 70, rounds + ' rounds');
+            const src = read(file);
+            assert.ok(src.includes('${allowHeldRecheckRound.toString()}') && /HeldSessionRecheck\.resting = !allowHeldRecheckRound\(streamInfo\.HeldSessionRecheck, Date\.now\(\)\);\s*\}\s*const heldRecheck = [\s\S]{0,900}?!isEnhanced && !heldRecheck\.resting\) \{/.test(src));
+        });
+    }
+}
+
 function testingHoldMain() {
     console.log('--- hold main when the backup is numbered far behind it ---');
     const TESTING = VAFT;
