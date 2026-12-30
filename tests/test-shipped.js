@@ -7322,6 +7322,128 @@ function testingLiveSequenceRenumber() {
         assert.strictEqual(helpers[0], helpers[1]);
     });
 }
+{
+    console.log('--- a clean backup numbered apart from main is renumbered, not refused ---');
+    const RENUMBER = ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js'];
+    const T0 = Date.parse('2026-12-30T16:00:00.000Z');
+    // `edge` is the start of the newest segment, seconds after T0; segments are 2s.
+    const list = (o) => {
+        const out = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:6', '#EXT-X-MEDIA-SEQUENCE:' + o.seq];
+        if (o.live) { out.push('#EXT-X-TWITCH-LIVE-SEQUENCE:' + o.live); }
+        out.push('#EXT-X-TWITCH-ELAPSED-SECS:' + (o.elapsed || 0).toFixed(3));
+        if (o.map) { out.push('#EXT-X-MAP:URI="https://x/init.mp4"'); }
+        if (o.ad) { out.push('#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"'); }
+        for (let k = 0; k < o.n; k++) {
+            if (!o.noDates) { out.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(T0 + (o.edge - (o.n - 1 - k) * 2) * 1000).toISOString()); }
+            out.push('#EXTINF:2.000,' + (o.ad ? 'DCM|1' : 'live'), 'https://x/' + (o.ad ? 'ad' : 'live') + (o.seq + k) + '.ts');
+        }
+        if (o.prefetch) { out.push('#EXT-X-TWITCH-PREFETCH:https://x/next.ts'); }
+        return out.join('\n') + '\n';
+    };
+    const seqOf = (t) => Number(t.match(/#EXT-X-MEDIA-SEQUENCE:(-?\d+)/)[1]);
+    const urls = (t) => t.split('\n').filter((l) => l.startsWith('https://'));
+    for (const file of RENUMBER) {
+        const helper = () => load([extractFunction(file, 'renumberBackupPlaylist')], ['renumberBackupPlaylist']).renumberBackupPlaylist;
+        // Measured 2026-12-30: main opened during a pre-roll, a clean popout session beside it, and main's
+        // own live numbering once its ad was over (offset 2177 and 3011).
+        check(file + ': the offset taken during the pre-roll is the one main has after it', () => {
+            const a = helper()(list({ seq: 0, n: 4, edge: 6, ad: true }), list({ seq: 2165, live: 2165, n: 14, edge: 2 }), null);
+            assert.strictEqual(a.offset, 2177);
+            const b = helper()(list({ seq: 0, n: 5, edge: 8, ad: true }), list({ seq: 3000, live: 3000, n: 15, edge: 6 }), null);
+            assert.strictEqual(b.offset, 3011);
+        });
+        check(file + ': segments that would be numbered below 0 are dropped, header kept consistent', () => {
+            const r = helper()(list({ seq: 0, n: 4, edge: 6, ad: true }), list({ seq: 2165, live: 2165, n: 14, edge: 2, elapsed: 4330, map: true, prefetch: true }), null);
+            assert.strictEqual(seqOf(r.text), 0);
+            assert.deepStrictEqual(urls(r.text), ['https://x/live2177.ts', 'https://x/live2178.ts']);
+            assert.ok(r.text.includes('#EXT-X-TWITCH-LIVE-SEQUENCE:2177\n'), r.text);
+            assert.ok(r.text.includes('#EXT-X-TWITCH-ELAPSED-SECS:4354\n'), r.text);
+            assert.ok(r.text.includes('#EXT-X-MAP:URI="https://x/init.mp4"\n') && r.text.includes('#EXT-X-TWITCH-PREFETCH:https://x/next.ts'));
+            assert.strictEqual((r.text.match(/#EXT-X-PROGRAM-DATE-TIME/g) || []).length, 2);
+        });
+        check(file + ': on the first poll of a page, at least 2 segments are left to play', () => {
+            const r = helper()(list({ seq: 0, n: 1, edge: 0, ad: true }), list({ seq: 2165, live: 2165, n: 14, edge: -4 }), null);
+            assert.strictEqual(seqOf(r.text), 0);
+            assert.strictEqual(urls(r.text).length, 2);
+        });
+        check(file + ': a later break of the same page (main in the hundreds) keeps every segment', () => {
+            const r = helper()(list({ seq: 400, n: 15, edge: 100, ad: true }), list({ seq: 9000, live: 9000, n: 15, edge: 100 }), null);
+            assert.strictEqual(seqOf(r.text), 400);
+            assert.strictEqual(urls(r.text).length, 15);
+        });
+        check(file + ': a session numbered from 0 is moved up to main', () => {
+            const r = helper()(list({ seq: 213, n: 15, edge: 100, ad: true }), list({ seq: 5, n: 10, edge: 100 }), null);
+            assert.strictEqual(seqOf(r.text) + 9, 227);
+        });
+        check(file + ': a segment keeps its number from one poll to the next, whatever the playlists\' relative lag', () => {
+            const f = helper();
+            let offset = null;
+            const seen = new Map();
+            for (let k = 0; k < 12; k++) {
+                const lag = [4, 2, 0, 4, 1, 0][k % 6];
+                const r = f(list({ seq: 0, n: 6 + k, edge: 10 + 2 * k, ad: true }), list({ seq: 2168 + k, live: 2168 + k, n: 14, edge: 10 + 2 * k - lag }), offset);
+                offset = r.offset;
+                urls(r.text).forEach((u, i) => {
+                    const n = seqOf(r.text) + i;
+                    assert.strictEqual(seen.has(u) ? seen.get(u) : n, n, u + ' renumbered between polls');
+                    seen.set(u, n);
+                });
+            }
+        });
+        check(file + ': another session of the same type (offset far from the last) is measured afresh', () => {
+            const r = helper()(list({ seq: 400, n: 15, edge: 100, ad: true }), list({ seq: 0, n: 15, edge: 100 }), 8600);
+            assert.strictEqual(seqOf(r.text), 400);
+        });
+        check(file + ': without dates or segments there is nothing to line up: null, never a throw', () => {
+            const ok = list({ seq: 0, n: 4, edge: 6, ad: true });
+            for (const [m, b] of [[ok, list({ seq: 9, n: 3, edge: 2, noDates: true })], [list({ seq: 0, n: 3, edge: 2, noDates: true }), ok], [ok, ''], [null, ok], [ok, '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:4\n']]) {
+                assert.strictEqual(helper()(m, b, null), null);
+            }
+        });
+        // The shipped decision: the renumbering step followed by the numbering check.
+        const decide = (o) => {
+            const src = extractFunction(file, 'processM3U8');
+            const from = src.indexOf('if (backupM3u8 && !backupCommitHasAds && streamInfo.IsShowingAd');
+            assert.ok(from !== -1, 'processM3U8 does not renumber');
+            const to = src.indexOf('if (backupM3u8) { streamInfo.MainHeldForAdsAt = 0; }', from);
+            const logs = [];
+            const si = Object.assign({ IsShowingAd: true, BreakCommitNotes: new Set(), AllBackupsAdLadenAt: 0, MainHeldForAdsAt: 0, BackupRenumber: null, ActiveBackupPlayerType: null }, o.si || {});
+            const out = new Function('streamInfo', 'textStr', 'isEnhanced', 'IsAdStrippingEnabled', 'console', 'state',
+                extractFunction(file, 'getPlaylistEdgeMs') + '\n' + extractFunction(file, 'renumberBackupPlaylist')
+                + '\nlet backupM3u8 = state.b, backupPlayerType = "site", backupCommitHasAds = state.ads;\n' + src.slice(from, to) + '\nreturn backupM3u8;')(
+                si, o.main, !!o.enhanced, true, { log: (m) => logs.push(String(m)) }, { b: o.backup, ads: !!o.ads });
+            return { out, si, logs };
+        };
+        const preroll = list({ seq: 0, n: 4, edge: 6, ad: true });
+        const clean = list({ seq: 2165, live: 2165, n: 14, edge: 2 });
+        check(file + ': pre-roll: the clean backup is served renumbered instead of a black screen', () => {
+            const r = decide({ main: preroll, backup: clean });
+            assert.ok(r.out, 'refused: ' + r.logs.join(' | '));
+            assert.strictEqual(seqOf(r.out), 0);
+            assert.strictEqual(r.si.MainHeldForAdsAt, 0);
+            assert.strictEqual(r.logs.filter((l) => /renumbered/.test(l)).length, 1);
+            assert.strictEqual(decide({ main: preroll, backup: clean, si: { BreakCommitNotes: r.si.BreakCommitNotes } }).logs.length, 0, 'logged once per break');
+        });
+        check(file + ': once renumbered, a type stays renumbered even when its raw numbers come within reach of main', () => {
+            const r = decide({ main: list({ seq: 20, n: 15, edge: 100, ad: true }), backup: list({ seq: 12, n: 15, edge: 100 }), si: { BackupRenumber: { type: 'site', offset: -8 } } });
+            assert.strictEqual(seqOf(r.out), 20);
+        });
+        check(file + ': a backup in step with main is served untouched', () => {
+            const b = list({ seq: 402, n: 15, edge: 100 });
+            assert.strictEqual(decide({ main: list({ seq: 400, n: 15, edge: 100, ad: true }), backup: b }).out, b);
+        });
+        check(file + ': still held: a backup with its own ad, or one running 60s behind', () => {
+            assert.strictEqual(decide({ main: preroll, backup: list({ seq: 2165, n: 14, edge: 2, ad: true }), ads: true }).out, null);
+            assert.strictEqual(decide({ main: preroll, backup: list({ seq: 2165, n: 14, edge: -54 }) }).out, null);
+        });
+        check(file + ': HEVC/AV1 is left alone', () => assert.strictEqual(decide({ main: preroll, backup: clean, enhanced: true }).out, clean));
+        check(file + ': serialized into the worker; the offset is cleared at break start and end', () => {
+            const src = read(file);
+            assert.ok(src.includes('${renumberBackupPlaylist.toString()}'));
+            assert.strictEqual((src.match(/streamInfo\.BackupRenumber = null;/g) || []).length, 2);
+        });
+    }
+}
 
 function testingHoldMain() {
     console.log('--- hold main when the backup is numbered far behind it ---');

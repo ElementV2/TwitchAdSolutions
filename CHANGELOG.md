@@ -1,5 +1,8 @@
 ## Unreleased
 
+### Fixed
+- **vaft 68.5.145 — no black screen when a clean replacement stream was available** (#339, #402). Opening a channel during a pre-roll gives your stream its own segment numbering from 0, while an ad-free replacement stream is numbered thousands higher. Since 68.5.130 vaft refused such a stream and blanked the ad instead, on that ad and every later one until the page was reloaded. vaft now renumbers the replacement so it follows on from your stream, and plays it (`Clean site backup renumbered to follow main: …`). On 2026-12-30, on 15s pre-rolls in a signed-out Chrome, the picture was stuck for 12-15s before and under 1s after. When every replacement stream has its own ad, the ad is still blanked. The idea of renumbering is from chardido/twizen-adblock.
+
 ### Added
 - **vaft-testing 715.0.105 — a log line testing whether replacement streams can be renumbered to fit the main stream.** When vaft refuses a replacement stream because its segment numbers are far from the main stream's, it holds the main stream and blanks the ad instead. On a page opened during a pre-roll that can happen on every later break, even when a clean replacement exists. Twitch numbers live segments in a second way that is the same in every session, and twizen-adblock renumbers its replacement streams by it. Testing now logs, once per stream type per break, where the refused stream would land if renumbered that way (`Numbering check: the site backup (…) renumbered by Twitch's live sequence, its newest segment #… would be #… against main's #… (in line; …)`). Nothing is served differently; the log is to show whether renumbering would line up before trying it.
 
