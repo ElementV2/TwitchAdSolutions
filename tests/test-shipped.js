@@ -1266,6 +1266,7 @@ const asyncChecks = (async () => {
     await vsnBackupSearchEndToEnd();
     await heldSessionRecheck();
     await playlistRelay();
+    await replayDuringAds();
     backupAdLengthNote();
     return logs;
 })();
@@ -7483,6 +7484,202 @@ function testingLiveSequenceRenumber() {
             const src = read(file);
             assert.ok(src.includes('${renumberBackupPlaylist.toString()}'));
             assert.strictEqual((src.match(/streamInfo\.BackupRenumber = null;/g) || []).length, 2);
+        });
+    }
+}
+
+// The replay a channel records while live has no stitched ads and the same picture, a few seconds behind. Run on the
+// shipped fetchReplayBackup with only the network stubbed.
+async function replayDuringAds() {
+    const checkAsync = async (message, fn) => {
+        let error = null;
+        try { await fn(); } catch (err) { error = err; }
+        check(message, () => { if (error) { throw error; } });
+    };
+    console.log('--- replay during ads: the recording in progress stands in for the stream ---');
+    const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",VIDEO="chunked",FRAME-RATE=60.000\nhttps://vod.example/a_chan_1/chunked/index-dvr.m3u8\n'
+        + '#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=640x360,CODECS="avc1.4D401E,mp4a.40.2",VIDEO="360p30",FRAME-RATE=30.000\nhttps://vod.example/a_chan_1/360p30/index-dvr.m3u8\n';
+    // A recording that began at 10:00:00 and holds n segments of 10s.
+    const replay = (n) => '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:12\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-TWITCH-ELAPSED-SECS:0.000\n#EXT-X-PROGRAM-DATE-TIME:2030-01-01T10:00:00.000Z\n'
+        + Array.from({ length: n }, (_, i) => '#EXTINF:10.000,\n' + i + '.ts\n').join('');
+    // Main: count segments of 2s from seq, the newest starting at 10:00:00 + edgeSecs.
+    const main = (seq, count, edgeSecs) => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n'
+        + Array.from({ length: count }, (_, i) => '#EXT-X-PROGRAM-DATE-TIME:' + new Date(Date.parse('2030-01-01T10:00:00.000Z') + (edgeSecs - (count - 1 - i) * 2) * 1000).toISOString() + '\n#EXTINF:2.000,live\nhttps://live.example/' + (seq + i) + '.ts\n').join('');
+    const RES = { Resolution: '1920x1080', FrameRate: '60.000', Codecs: 'avc1.64002A,mp4a.40.2', Video: 'chunked' };
+    const listed = (text) => {
+        const seq = parseInt((text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
+        const uris = text.split('\n').filter((l) => l && l[0] !== '#');
+        return { seq, uris, last: seq + uris.length - 1 };
+    };
+    for (const file of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
+        const setup = (opts) => {
+            const o = Object.assign({ n: 100, status: 'RECORDING', token: true, usher: 200 }, opts || {});
+            const calls = { gql: [], fetch: [] }, logs = [], now = { t: 1e12 };
+            const gqlRequest = async (body, signedOut) => {
+                calls.gql.push({ body, signedOut });
+                if (o.gqlThrows) { throw new Error('net'); }
+                const q = body.query || '';
+                if (q.includes('videoPlaybackAccessToken')) { return { status: 200, json: async () => ({ data: { videoPlaybackAccessToken: o.token ? { value: '{"t":1}', signature: 'sig' } : null } }) }; }
+                return { status: 200, json: async () => ({ data: { user: { videos: { edges: o.status ? [{ node: { id: '777', status: o.status } }] : [] } } } }) };
+            };
+            const realFetch = async (url) => {
+                calls.fetch.push(String(url));
+                if (String(url).startsWith('https://usher.ttvnw.net/vod/')) { return { status: o.usher, text: async () => MASTER }; }
+                return { status: 200, text: async () => replay(o.n) };
+            };
+            const names = ['parseAttributes', 'videoCodecFamily', 'getStreamUrlForResolution', 'describeVariant', 'getPlaylistEdgeMs', 'fetchReplayBackup'];
+            const fn = new Function('gqlRequest', 'fetchWithTimeout', 'console', 'Date',
+                names.map((n) => extractFunction(file, n)).join('\n') + '\nreturn fetchReplayBackup;')(
+                gqlRequest, (f, url) => f(url), { log: (m) => logs.push(String(m)) }, class extends Date { static now() { return now.t; } });
+            const si = new Function(extractFunction(file, 'createStreamInfo') + '\nreturn createStreamInfo("a chan", "", "");')();
+            return { o, si, calls, logs, now, go: (mainText, res) => fn(realFetch, si, mainText, res || RES) };
+        };
+        await checkAsync(file + ': the last two replay segments, numbered so the newest follows main\'s newest', async () => {
+            const t = setup();
+            const out = await t.go(main(5000, 14, 995));
+            assert.ok(out && typeof out.text === 'string', 'no playlist: ' + t.logs.join(' | '));
+            const r = listed(out.text);
+            assert.deepStrictEqual(r.uris, ['https://vod.example/a_chan_1/chunked/98.ts', 'https://vod.example/a_chan_1/chunked/99.ts']);
+            assert.strictEqual(r.last, 5014, 'main\'s newest is #5013');
+            assert.strictEqual((out.text.match(/^#EXTINF:10\.000,live$/gm) || []).length, 2, 'each segment labelled live');
+            assert.ok(!/stitched-ad|ENDLIST|PLAYLIST-TYPE/.test(out.text));
+            assert.ok(out.text.includes('#EXT-X-PROGRAM-DATE-TIME:2030-01-01T10:16:30.000Z'), 'the newest segment starts 990s into the recording');
+            assert.ok(/#EXT-X-TWITCH-ELAPSED-SECS:980\.000/.test(out.text));
+            assert.ok(/1920x1080/.test(out.variant), out.variant);
+        });
+        await checkAsync(file + ': the shipped renumbering leaves it as it is', async () => {
+            const t = setup();
+            const m = main(5000, 14, 995);
+            const out = await t.go(m);
+            const renumber = new Function(extractFunction(file, 'renumberBackupPlaylist') + '\nreturn renumberBackupPlaylist;')();
+            const again = renumber(m, out.text, 0, true);
+            assert.ok(again && again.offset === 0 && again.pinned === true);
+            assert.strictEqual(again.text.trim(), out.text.trim());
+        });
+        await checkAsync(file + ': main listing no segment (a page opened on an ad): numbered from main\'s own start', async () => {
+            const t = setup();
+            const out = await t.go('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n');
+            assert.strictEqual(listed(out.text).seq, 0);
+            assert.strictEqual(listed(out.text).uris.length, 2);
+        });
+        await checkAsync(file + ': numbers hold for the break whatever main does, and start afresh on the next break', async () => {
+            const t = setup();
+            await t.go(main(5000, 14, 995));
+            t.si.BackupRenumber = { type: 'replay', offset: 0, pinned: true };
+            t.o.n = 101; t.now.t += 10000;
+            assert.strictEqual(listed((await t.go(main(5000, 19, 1005))).text).last, 5015, 'one new replay segment is one number on');
+            t.o.n = 102; t.now.t += 10000;
+            const third = listed((await t.go(main(5000, 24, 1015))).text);
+            assert.deepStrictEqual([third.seq, third.last, third.uris[1].split('/').pop()], [5015, 5016, '101.ts']);
+            t.si.BackupRenumber = null;
+            t.o.n = 200; t.now.t += 990000;
+            assert.strictEqual(listed((await t.go(main(6000, 14, 2000))).text).last, 6014);
+        });
+        await checkAsync(file + ': one lookup, signed out; the replay playlist is fetched at most every 2.5s', async () => {
+            const t = setup();
+            await t.go(main(5000, 14, 995));
+            t.now.t += 1000; await t.go(main(5001, 14, 997));
+            t.now.t += 1000; await t.go(main(5002, 14, 999));
+            t.now.t += 1000; await t.go(main(5003, 14, 1001));
+            assert.strictEqual(t.calls.gql.length, 2, 'gql calls: ' + t.calls.gql.length);
+            assert.ok(t.calls.gql.every((c) => c.signedOut === true), 'the lookup carried the login');
+            assert.strictEqual(t.calls.gql[0].body.variables.login, 'a chan');
+            assert.strictEqual(t.calls.gql[1].body.variables.id, '777');
+            assert.strictEqual(t.calls.fetch.filter((u) => u.startsWith('https://usher.ttvnw.net/vod/777.m3u8?')).length, 1);
+            assert.ok(/[?&]sig=sig(&|$)/.test(t.calls.fetch[0]) && t.calls.fetch[0].includes('token=%7B%22t%22%3A1%7D'), t.calls.fetch[0]);
+            assert.strictEqual(t.calls.fetch.filter((u) => u.endsWith('index-dvr.m3u8')).length, 2);
+        });
+        await checkAsync(file + ': polls arriving together share one lookup', async () => {
+            const t = setup();
+            await Promise.all([t.go(main(5000, 14, 995)), t.go(main(5000, 14, 995)), t.go(main(5000, 14, 995))]);
+            assert.strictEqual(t.calls.gql.length, 2);
+        });
+        await checkAsync(file + ': the replay follows the quality being played, poll by poll', async () => {
+            const t = setup();
+            const low = { Resolution: '640x360', FrameRate: '30.000', Codecs: 'avc1.4D401E,mp4a.40.2', Video: '360p30' };
+            assert.ok(listed((await t.go(main(5000, 14, 995), low)).text).uris[0].includes('/360p30/'));
+            t.si.BackupRenumber = { type: 'replay', offset: 0, pinned: true };
+            t.now.t += 500;
+            const hi = await t.go(main(5001, 14, 997));
+            assert.ok(listed(hi.text).uris[0].includes('/chunked/'), 'kept the first quality: ' + listed(hi.text).uris[0]);
+            assert.strictEqual(listed(hi.text).last, 5014);
+        });
+        for (const [name, opts, lasting] of [['is not recording a replay', { status: 'RECORDED' }, true], ['has no replay at all', { status: null }, true],
+            ['refuses its replay token (subscribers only)', { token: false }, true], ['has its replay refused by usher', { usher: 403 }, true], ['cannot be looked up (network)', { gqlThrows: true }, false]]) {
+            await checkAsync(file + ': a channel that ' + name + ': null, one line, never a throw, left alone for ' + (lasting ? '5 minutes' : '1 minute'), async () => {
+                const t = setup(opts);
+                assert.strictEqual(await t.go(main(5000, 14, 995)), null);
+                const n = t.calls.gql.length;
+                t.now.t += (lasting ? 299 : 59) * 1000;
+                assert.strictEqual(await t.go(main(5000, 14, 995)), null);
+                assert.strictEqual(t.calls.gql.length, n, 'asked again too soon');
+                assert.strictEqual(t.logs.length, 1, t.logs.join(' | '));
+                t.now.t += 2000;
+                await t.go(main(5000, 14, 995));
+                assert.ok(t.calls.gql.length > n, 'never asked again');
+            });
+        }
+        await checkAsync(file + ': a recording that stopped growing for 30s is dropped', async () => {
+            const t = setup();
+            assert.ok(await t.go(main(5000, 14, 995)));
+            t.si.BackupRenumber = { type: 'replay', offset: 0, pinned: true };
+            t.now.t += 29000;
+            assert.ok(await t.go(main(5000, 28, 1023)));
+            t.now.t += 2000;
+            assert.strictEqual(await t.go(main(5000, 29, 1025)), null);
+        });
+        await checkAsync(file + ': a recording far behind main (an earlier broadcast) is refused; a few seconds behind is fine', async () => {
+            assert.strictEqual(await setup().go(main(5000, 14, 1000 + 130)), null);
+            assert.ok(await setup().go(main(5000, 14, 1000 + 20)));
+        });
+        await checkAsync(file + ': a recording with fewer than two segments, or no start time, is refused', async () => {
+            assert.strictEqual(await setup({ n: 1 }).go(main(5000, 14, 15)), null);
+        });
+        check(file + ': on by default, serialized into the worker, and the stream object declares its state', () => {
+            const src = read(file);
+            assert.ok(/scope\.ReplayDuringAds = true;/.test(extractFunction(file, 'declareOptions')));
+            assert.ok(src.includes('${fetchReplayBackup.toString()}'));
+            assert.ok(src.includes('ReplayDuringAds = ${ReplayDuringAds};'));
+            assert.ok(/Replay: \{ master: '', pending: null, url: '', text: '', at: 0, base: null, count: 0, grewAt: 0, failedAt: 0, retryMs: 0 \},/.test(extractFunction(file, 'createStreamInfo')));
+        });
+        check(file + ': only the exact string false turns it off; anything else is reported and leaves it on', () => {
+            const src = read(file);
+            const at = src.indexOf("localStorage.getItem('twitchAdSolutions_replayDuringAds')");
+            assert.ok(at !== -1);
+            const block = src.slice(at, src.indexOf('const ls', at + 10));
+            const run = (value) => {
+                const logs = [];
+                const on = new Function('localStorage', 'console', 'let ReplayDuringAds = true;\nconst lsReplayDuringAds = ' + block + '\nreturn ReplayDuringAds;')({ getItem: () => value }, { log: (m) => logs.push(m) });
+                return { on, logs };
+            };
+            assert.deepStrictEqual([run(null).on, run(null).logs.length], [true, 0]);
+            assert.deepStrictEqual([run('true').on, run('true').logs.length], [true, 0]);
+            assert.deepStrictEqual([run('false').on, run('false').logs.length], [false, 1]);
+            assert.deepStrictEqual([run('0').on, run('0').logs.length], [true, 1]);
+        });
+        await checkAsync(file + ': tried before the relay and the search, never on HEVC/AV1; the relay is asked only when it has nothing', async () => {
+            const src = extractFunction(file, 'processM3U8');
+            const from = src.indexOf('const replayed = ReplayDuringAds && !isEnhanced ? await fetchReplayBackup(');
+            const to = src.indexOf('} else if (PlaylistRelay) {', from);
+            assert.ok(from !== -1 && to > from && to < src.indexOf('let isDoingMinimalRequests = false;'), 'block not where expected');
+            const run = async (on, answer, enhanced) => {
+                const si = { AllBackupsAdLadenAt: 5, BackupRenumber: null, BreakCommitNotes: new Set() };
+                let asked = 0, relayAsked = false;
+                const AsyncFunction = (async () => {}).constructor;
+                const out = await new AsyncFunction('ReplayDuringAds', 'fetchReplayBackup', 'streamInfo', 'realFetch', 'textStr', 'currentResolution', 'isEnhanced', 'backupVariantByType', 'relay',
+                    'let backupM3u8 = null, backupPlayerType = null, backupCommitReason = "", backupCommitHasAds = true, backupCommitFresh = true;\n' + src.slice(from, to)
+                    + '} else { relay(); }\nreturn { backupM3u8, backupPlayerType, backupCommitReason, backupCommitHasAds, backupCommitFresh };')(on, async () => { asked++; return answer; }, si, null, 'm', null, enhanced, {}, () => { relayAsked = true; });
+                return { out, si, asked, relayAsked };
+            };
+            const hit = await run(true, { text: 'R', variant: 'v' }, false);
+            assert.deepStrictEqual(hit.out, { backupM3u8: 'R', backupPlayerType: 'replay', backupCommitReason: 'clean', backupCommitHasAds: false, backupCommitFresh: false });
+            assert.strictEqual(hit.si.AllBackupsAdLadenAt, 0);
+            assert.deepStrictEqual(hit.si.BackupRenumber, { type: 'replay', offset: 0, pinned: true });
+            assert.strictEqual(hit.relayAsked, false);
+            for (const [on, answer, enhanced, asked] of [[false, { text: 'R' }, false, 0], [true, { text: 'R' }, true, 0], [true, null, false, 1]]) {
+                const miss = await run(on, answer, enhanced);
+                assert.deepStrictEqual([miss.asked, miss.out.backupM3u8, miss.si.BackupRenumber, miss.si.AllBackupsAdLadenAt, miss.relayAsked], [asked, null, null, 5, true]);
+            }
         });
     }
 }

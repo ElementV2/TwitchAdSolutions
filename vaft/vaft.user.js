@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      68.5.147
+// @version      68.5.148
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 233;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 234;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -123,6 +123,7 @@
         scope.EarlyReleaseSkipReload = true;// Default on since v68.5.84 (opt out: twitchAdSolutions_earlyReleaseSkipReload=false; needs EarlyAdRelease): after a break whose main playlist was released, skip the end-of-break hard reload; the page reloads after all if playback has not resumed 4s later
         scope.BackupTokensSignedOut = true;// Default on since 68.5.126 / 715.0.87 (opt out: twitchAdSolutions_backupTokensSignedOut=false): request BACKUP stream tokens without the login (no Authorization, Client-Integrity or Client-Session-Id, and a separate random X-Device-Id), as vaft did by accident until v68.5.29. On 2026-12-09 a signed-in viewer with it on got a clean full-quality site backup at once on two breaks, each backup given its own short ad rather than the account's break; signed-in without it, every backup had the main stream's ad (#338, #370). The page's own stream and the ad-tracking events stay signed in
         scope.SignedOutDeviceID = null;// The device ID sent with signed-out backup tokens: random, made on first use, kept for the worker's lifetime like a real signed-out viewer's
+        scope.ReplayDuringAds = true;// On by default (opt out: twitchAdSolutions_replayDuringAds=false): during an ad, serve the replay the channel is recording, which carries no stitched ad and runs 4-15s behind live. Asked of Twitch only, signed out.
         scope.PlaylistRelay = '';// Off unless twitchAdSolutions_playlistRelay is set: address of a third-party server that opens the stream from a country without ads. It sees the viewer's IP address and the channel name.
         scope.LiveMarkerBreakEnd = true;// Default on since v68.5.76 (opt out: twitchAdSolutions_liveMarkerBreakEnd=false): count a poll as clean once Twitch's live marker proves the stitched ads are over, instead of waiting ~30s for the held ad block to age out
         scope.DisableAdSpoofing = true;// Default OFF (was ON through v68.2.0). The always-100%-watched + audible + visible spoof beacon pattern may itself fingerprint as anomalous and trigger detection escalation (CSAI reaching the committed backup) — observed correlation in field + TTV-AB maintainer hypothesis. Spoof-accepted (no GQL rejection) does NOT prove not-fingerprinted; Twitch can 200-OK while using the beacon pattern as silent detection input. Opt in by setting twitchAdSolutions_disableAdSpoofing=false to re-enable the GQL ad-tracking beacons (video_ad_impression, video_ad_quartile_complete x 4, video_ad_pod_complete).
@@ -241,6 +242,7 @@
             AllBackupsAdLadenAt: 0,
             MainHeldForAdsAt: 0,// main held through the ad because the backup on offer is a separate session numbered far behind it
             BackupRenumber: null,// { type, offset, pinned } of the backup renumbered into main's numbering this break (pinned: set while main listed no segment)
+            Replay: { master: '', pending: null, url: '', text: '', at: 0, base: null, count: 0, grewAt: 0, failedAt: 0, retryMs: 0 },// the replay in progress served during ads (fetchReplayBackup)
             Relay: { master: '', pending: null, failedAt: 0 },// the playlist relay's stream list for this channel (fetchRelayBackup)
             HeldSessionRecheck: null,// the hold's recheck of this break's ad-laden sessions: { sessions: Map<type, session>, counts for the end-of-break line }
             LoggedEarlyReloadSkipThisBreak: false,
@@ -537,6 +539,7 @@
                     ${renumberBackupPlaylist.toString()}
                     ${allowHeldRecheckRound.toString()}
                     ${fetchRelayBackup.toString()}
+                    ${fetchReplayBackup.toString()}
                     ${noteSignedOutBackupFailure.toString()}
                     ${fetchWithTimeout.toString()}
                     ${removeClientSideAdSlotMarkers.toString()}
@@ -582,6 +585,7 @@
                     EarlyReleaseSkipReload = ${EarlyReleaseSkipReload};
                     BackupTokensSignedOut = ${BackupTokensSignedOut};
                     PlaylistRelay = ${JSON.stringify(PlaylistRelay)};
+                    ReplayDuringAds = ${ReplayDuringAds};
                     CapturePlaylists = ${CapturePlaylists};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
                     GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
@@ -2238,6 +2242,101 @@
         }
         return { text: out.join('\n'), offset: offset, pinned: pinned || mainEmpty };
     }
+    // The replay a channel records while it is live, served during an ad (ReplayDuringAds): Twitch stitches no ad into it,
+    // its segments carry the live stream's own timestamps, and its newest one ends 4-15s behind live (measured 2026-12-30).
+    // Unlike a backup stream it is no viewer session, so it never gets an ad of its own. The last two segments are listed,
+    // numbered so the newest follows main's newest; that numbering holds for the break. Null when the channel records no
+    // replay, restricts it, or the recording is not this broadcast's. Serialized into the worker blob.
+    async function fetchReplayBackup(realFetch, streamInfo, mainText, resolutionInfo) {
+        const rp = streamInfo.Replay;
+        if (rp.failedAt && Date.now() - rp.failedAt < rp.retryMs) { return null; }
+        try {
+            if (!rp.master) {
+                if (!rp.pending) {
+                    rp.pending = (async () => {
+                        const lasting = (text) => { const e = new Error(text); e.lasting = true; return e; };
+                        const found = await (await gqlRequest({ query: 'query($login:String!){user(login:$login){videos(first:1,type:ARCHIVE,sort:TIME){edges{node{id status}}}}}', variables: { login: streamInfo.ChannelName } }, true)).json();
+                        const edges = found && found.data && found.data.user && found.data.user.videos && found.data.user.videos.edges;
+                        const node = edges && edges[0] && edges[0].node;
+                        if (!node || node.status !== 'RECORDING') { throw lasting('this channel is not recording a replay'); }
+                        const granted = await (await gqlRequest({ query: 'query($id:ID!){videoPlaybackAccessToken(id:$id,params:{platform:"web",playerBackend:"mediaplayer",playerType:"site"}){value signature}}', variables: { id: node.id } }, true)).json();
+                        const token = granted && granted.data && granted.data.videoPlaybackAccessToken;
+                        if (!token) { throw lasting('its replay is restricted'); }
+                        const list = new URL('https://usher.ttvnw.net/vod/' + encodeURIComponent(node.id) + '.m3u8');
+                        list.searchParams.set('allow_source', 'true');
+                        list.searchParams.set('sig', token.signature);
+                        list.searchParams.set('token', token.value);
+                        const response = await fetchWithTimeout(realFetch, list.href, 5000, 'Replay stream list');
+                        if (response.status === 403) { throw lasting('its replay is restricted'); }
+                        if (response.status !== 200) { throw new Error('replay stream list HTTP ' + response.status); }
+                        return response.text();
+                    })();
+                }
+                const pending = rp.pending;
+                try { rp.master = await pending; } finally { if (rp.pending === pending) { rp.pending = null; } }
+            }
+            const url = getStreamUrlForResolution(rp.master, resolutionInfo, streamInfo, false);
+            if (!url) { throw new Error('no replay quality to match'); }
+            if (rp.url !== url || !rp.text || Date.now() - rp.at > 2500) {
+                const response = await fetchWithTimeout(realFetch, url, 5000, 'Replay playlist');
+                if (response.status !== 200) { throw new Error('replay playlist HTTP ' + response.status); }
+                rp.text = await response.text();
+                rp.url = url;
+                rp.at = Date.now();
+            }
+            const lines = rp.text.split('\n');
+            const segs = [];
+            let elapsed = 0, secs = NaN;
+            const startMs = Date.parse((rp.text.match(/#EXT-X-PROGRAM-DATE-TIME:(\S+)/) || [])[1] || '');
+            for (let i = 0; i < lines.length; i++) {
+                const l = lines[i].trim();
+                if (l.startsWith('#EXTINF:')) {
+                    secs = parseFloat(l.slice(8)) || 0;
+                } else if (l && l[0] !== '#' && Number.isFinite(secs)) {
+                    segs.push({ uri: new URL(l, url).href, secs: secs, at: elapsed });
+                    elapsed += secs;
+                    secs = NaN;
+                }
+            }
+            if (segs.length < 2 || !Number.isFinite(startMs)) { throw new Error('its replay has no video yet'); }
+            // A recording that is not this broadcast's: it has stopped growing, or ends long before main's newest segment.
+            if (segs.length !== rp.count) {
+                rp.count = segs.length;
+                rp.grewAt = Date.now();
+            } else if (Date.now() - rp.grewAt > 30000) {
+                throw new Error('its replay stopped growing');
+            }
+            const mainEdgeMs = getPlaylistEdgeMs(mainText);
+            const behindMs = mainEdgeMs > 0 ? mainEdgeMs - (startMs + elapsed * 1000) : 0;
+            if (behindMs > 120000) { throw new Error('its replay ends ' + Math.round(behindMs / 1000) + 's before the live stream'); }
+            const mainSeq = parseInt((mainText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
+            const mainCount = (mainText.match(/^#EXTINF:/gm) || []).length;
+            if (!Number.isFinite(mainSeq)) { throw new Error('the main playlist has no numbering'); }
+            const lastIdx = segs.length - 1;
+            if (rp.base === null || !streamInfo.BackupRenumber || streamInfo.BackupRenumber.type !== 'replay') {
+                // With segments on main the newest replay segment takes the number after main's newest, so the player fetches
+                // it next; with none (a page opened on an ad) the two listed start at main's own first number.
+                rp.base = mainCount ? mainSeq + mainCount - lastIdx : mainSeq - (lastIdx - 1);
+                console.log('[AD DEBUG] Replay in progress served during the ad — its newest 10s segment ' + (mainEdgeMs > 0 ? 'ends ' + (Math.abs(behindMs) / 1000).toFixed(1) + 's ' + (behindMs >= 0 ? 'before' : 'after') + ' main\'s newest one starts' : 'cannot be placed against main, which lists no segment') + '; no viewer session, so no ad of its own');
+            }
+            const from = lastIdx - 1;
+            const out = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:12', '#EXT-X-MEDIA-SEQUENCE:' + (from + rp.base), '#EXT-X-TWITCH-ELAPSED-SECS:' + segs[from].at.toFixed(3), '#EXT-X-TWITCH-TOTAL-SECS:' + elapsed.toFixed(3)];
+            for (let k = from; k <= lastIdx; k++) {
+                out.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(startMs + segs[k].at * 1000).toISOString(), '#EXTINF:' + segs[k].secs.toFixed(3) + ',live', segs[k].uri);
+            }
+            rp.failedAt = 0;
+            return { text: out.join('\n') + '\n', variant: describeVariant(rp.master, url) };
+        } catch (err) {
+            rp.master = '';
+            rp.url = '';
+            rp.text = '';
+            rp.base = null;
+            rp.failedAt = Date.now();
+            rp.retryMs = err && err.lasting ? 300000 : 60000;
+            console.log('[AD DEBUG] Replay not usable during this ad (' + (err && err.message || String(err)) + ') — searching backup streams instead, replay tried again in ' + (rp.retryMs / 60000) + ' min');
+            return null;
+        }
+    }
     // An ad-free playlist through a relay (opt-in, PlaylistRelay): a server that requests the stream list from a country where
     // Twitch sells no ads, as luminous-ttv does. Asked once per session; the playlists and video then come from Twitch itself.
     // It is sent the channel name only: no login, cookies or page address. Any failure, or a playlist with an ad, returns null
@@ -2919,8 +3018,22 @@
             let backupCommitHasAds = false;
             let backupCommitFresh = false;// the committed playlist came from a token fetched on this search (a new session)
             let fallbackHasAds = false;
-            // The relay first, also while a backup or main is held: it is one request and opens no session of the viewer's own.
-            if (PlaylistRelay) {
+            // The replay being recorded first, also while a backup or main is held: it is no viewer session, so it gets no ad
+            // of its own. Not on HEVC/AV1: its codec is not checked. Then the relay (opt-in), for channels that record none:
+            // one request, and no session of the viewer's own either.
+            const replayed = ReplayDuringAds && !isEnhanced ? await fetchReplayBackup(realFetch, streamInfo, textStr, currentResolution) : null;
+            if (replayed) {
+                backupPlayerType = 'replay';
+                backupM3u8 = replayed.text;
+                backupVariantByType[backupPlayerType] = replayed.variant;
+                backupCommitReason = 'clean';
+                backupCommitHasAds = false;
+                backupCommitFresh = false;
+                streamInfo.AllBackupsAdLadenAt = 0;
+                // Already numbered to follow main, and on its own 10s segments: kept out of the numbering checks.
+                streamInfo.BackupRenumber = { type: 'replay', offset: 0, pinned: true };
+                streamInfo.BreakCommitNotes.add('renumbered:replay');
+            } else if (PlaylistRelay) {
                 const relayed = await fetchRelayBackup(realFetch, streamInfo, PlaylistRelay, currentResolution, isEnhanced && !!streamInfo.ModifiedM3U8 && streamInfo.IsUsingModifiedM3U8);
                 if (relayed) {
                     backupPlayerType = 'relay';
@@ -6591,6 +6704,14 @@
             console.log('[AD DEBUG] Playlist relay ENABLED via localStorage — during ads the stream is requested through ' + new URL(playlistRelay.url).host + ', a third-party server that sees your IP address and the channel name');
         } else if (playlistRelay.invalid) {
             console.log('[AD DEBUG] twitchAdSolutions_playlistRelay is set to ' + JSON.stringify(lsPlaylistRelay) + ' — ignored; set it to true, or to an https address containing $channel');
+        }
+        const lsReplayDuringAds = localStorage.getItem('twitchAdSolutions_replayDuringAds');
+        // On by default (68.5.148). Only the exact string 'false' turns it off; anything else is reported and leaves it on.
+        if (lsReplayDuringAds === 'false') {
+            ReplayDuringAds = false;
+            console.log('[AD DEBUG] Replay during ads DISABLED via localStorage — an ad is covered by backup streams only');
+        } else if (lsReplayDuringAds !== null && lsReplayDuringAds !== 'true') {
+            console.log('[AD DEBUG] twitchAdSolutions_replayDuringAds is set to ' + JSON.stringify(lsReplayDuringAds) + ' — ignored, the replay stays in use during ads; set it to false to turn that off');
         }
         const lsBackupTokensSignedOut = localStorage.getItem('twitchAdSolutions_backupTokensSignedOut');
         // Default on since 68.5.126 / 715.0.87. Only the exact string 'false' turns it off; 'true' (the old
