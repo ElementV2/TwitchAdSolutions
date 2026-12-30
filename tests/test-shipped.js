@@ -1265,6 +1265,7 @@ const asyncChecks = (async () => {
     await vsnMasterFailurePassthrough();
     await vsnBackupSearchEndToEnd();
     await heldSessionRecheck();
+    await playlistRelay();
     backupAdLengthNote();
     return logs;
 })();
@@ -7405,13 +7406,13 @@ function testingLiveSequenceRenumber() {
             const src = extractFunction(file, 'processM3U8');
             const from = src.indexOf('if (backupM3u8 && !backupCommitHasAds && streamInfo.IsShowingAd');
             assert.ok(from !== -1, 'processM3U8 does not renumber');
-            const to = src.indexOf('if (backupM3u8) { streamInfo.MainHeldForAdsAt = 0; }', from);
+            const to = src.indexOf('if (heldServedType && backupM3u8', from);
             const logs = [];
             const si = Object.assign({ IsShowingAd: true, BreakCommitNotes: new Set(), AllBackupsAdLadenAt: 0, MainHeldForAdsAt: 0, BackupRenumber: null, ActiveBackupPlayerType: null }, o.si || {});
             const out = new Function('streamInfo', 'textStr', 'isEnhanced', 'IsAdStrippingEnabled', 'console', 'state',
                 extractFunction(file, 'getPlaylistEdgeMs') + '\n' + extractFunction(file, 'renumberBackupPlaylist')
-                + '\nlet backupM3u8 = state.b, backupPlayerType = "site", backupCommitHasAds = state.ads;\n' + src.slice(from, to) + '\nreturn backupM3u8;')(
-                si, o.main, !!o.enhanced, true, { log: (m) => logs.push(String(m)) }, { b: o.backup, ads: !!o.ads });
+                + '\nlet backupM3u8 = state.b, backupPlayerType = state.type, backupCommitHasAds = state.ads;\n' + src.slice(from, to) + '\nreturn backupM3u8;')(
+                si, o.main, !!o.enhanced, true, { log: (m) => logs.push(String(m)) }, { b: o.backup, ads: !!o.ads, type: o.type || 'site' });
             return { out, si, logs };
         };
         const preroll = list({ seq: 0, n: 4, edge: 6, ad: true });
@@ -7437,10 +7438,148 @@ function testingLiveSequenceRenumber() {
             assert.strictEqual(decide({ main: preroll, backup: list({ seq: 2165, n: 14, edge: -54 }) }).out, null);
         });
         check(file + ': HEVC/AV1 is left alone', () => assert.strictEqual(decide({ main: preroll, backup: clean, enhanced: true }).out, clean));
+        // 2026-12-30 (nisqyy, hanssama, Firefox): main's playlist listed no segment at all during the ad ("main's #0"),
+        // and a clean site backup was refused for the rest of the break.
+        const empty = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"', ''].join('\n');
+        const site = (k) => list({ seq: 9397 + k, live: 9397 + k, n: 14, edge: 2 * k });
+        check(file + ': main lists no segment: the clean backup is served from main\'s number', () => {
+            const r = decide({ main: empty, backup: site(0) });
+            assert.ok(r.out, 'refused: ' + r.logs.join(' | '));
+            assert.strictEqual(seqOf(r.out), 0);
+            assert.strictEqual(urls(r.out).length, 14);
+            assert.strictEqual(r.si.MainHeldForAdsAt, 0);
+        });
+        check(file + ': main lists no segment: numbers stay put on later polls, also once main lists some', () => {
+            const si = { BreakCommitNotes: new Set() };
+            let r = decide({ main: empty, backup: site(0), si });
+            const next = (main, k, type) => {
+                r = decide({ main, backup: site(k), si: { BreakCommitNotes: r.si.BreakCommitNotes, BackupRenumber: r.si.BackupRenumber, LastServedBackupM3u8: r.out }, type });
+                assert.ok(r.out, 'refused at ' + k + ': ' + r.logs.join(' | '));
+                assert.strictEqual(seqOf(r.out), k);
+            };
+            next(empty, 1);
+            next(empty, 5);
+            next(list({ seq: 0, n: 2, edge: 60, ad: true }), 30);
+            next(list({ seq: 0, n: 4, edge: 64, ad: true }), 32);
+        });
+        check(file + ': main lists no segment: another backup type goes on from the numbers last served', () => {
+            const first = decide({ main: empty, backup: site(20) });
+            const second = decide({ main: empty, backup: list({ seq: 500, n: 14, edge: 42 }), type: 'embed', si: { BackupRenumber: { type: 'site', offset: first.si.BackupRenumber.offset, pinned: true }, LastServedBackupM3u8: first.out } });
+            assert.strictEqual(seqOf(second.out), seqOf(first.out) + 1);
+        });
+        check(file + ': main lists no segment: a backup with its own ad is still refused', () => {
+            assert.strictEqual(decide({ main: empty, backup: list({ seq: 9397, n: 14, edge: 2, ad: true }), ads: true }).out, null);
+        });
+        check(file + ': numbers set without main are never kept past the break: the end-of-break reload is not skipped', () => {
+            const lines = extractFunction(file, 'processM3U8').split('\n');
+            const at = lines.findIndex((l) => l.includes('const skipReloadAfterRelease ='));
+            const line = lines.slice(at - 1, at + 1).join('\n');
+            const skip = (renumber) => new Function('EarlyReleaseSkipReload', 'EarlyAdRelease', 'streamInfo', line + '\nreturn skipReloadAfterRelease;')(true, true, { EarlyReleasedSources: new Set(['main']), IsUsingModifiedM3U8: false, BackupRenumber: renumber });
+            assert.strictEqual(skip(null), true);
+            assert.strictEqual(skip({ type: 'site', offset: 3 }), true);
+            assert.strictEqual(skip({ type: 'site', offset: 3, pinned: true }), false);
+        });
         check(file + ': serialized into the worker; the offset is cleared at break start and end', () => {
             const src = read(file);
             assert.ok(src.includes('${renumberBackupPlaylist.toString()}'));
             assert.strictEqual((src.match(/streamInfo\.BackupRenumber = null;/g) || []).length, 2);
+        });
+    }
+}
+
+async function playlistRelay() {
+    const checkAsync = async (message, fn) => {
+        let error = null;
+        try { await fn(); } catch (err) { error = err; }
+        check(message, () => { if (error) { throw error; } });
+    };
+    console.log('--- playlist relay (opt-in): an ad-free playlist from a third-party server ---');
+    const TEMPLATE = 'https://relay.example/live/$channel?allow_source=true';
+    const MASTER = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1920x1080,CODECS="avc1.64002A,mp4a.40.2",FRAME-RATE=60.000\nhttps://v.example/1080.m3u8\n';
+    const CLEAN = '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:9000\n#EXTINF:2.000,live\nhttps://v.example/1.ts\n';
+    const AD = CLEAN + '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n';
+    for (const file of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
+        const relay = (answer, now) => {
+            const calls = [], logs = [];
+            const fn = new Function('fetchWithTimeout', 'getStreamUrlForResolution', 'hasAdTags', 'absolutizePlaylistUris', 'describeVariant', 'console', 'Date',
+                extractFunction(file, 'fetchRelayBackup') + '\nreturn fetchRelayBackup;')(
+                (f, url, ms, label) => f(url, { signal: 's' }), () => 'https://v.example/1080.m3u8', (t) => t.includes('stitched-ad'), (t) => t, () => '1920x1080',
+                { log: (m) => logs.push(String(m)) }, { now: () => now.t });
+            const realFetch = async (url, init) => {
+                calls.push({ url, init });
+                const a = answer(url, calls.length);
+                if (a instanceof Error) { throw a; }
+                return { status: a.status || 200, text: async () => a.text };
+            };
+            const si = { ChannelName: 'some chan', Relay: { master: '', pending: null, failedAt: 0 } };
+            return { si, calls, logs, go: () => fn(realFetch, si, TEMPLATE, { Resolution: '1920x1080' }, false) };
+        };
+        const ok = (url) => ({ text: url.includes('/live/') ? MASTER : CLEAN });
+        await checkAsync(file + ': one relay request, then only Twitch is polled; no cookies or page address sent', async () => {
+            const r = relay(ok, { t: 1e6 });
+            assert.strictEqual((await r.go()).text, CLEAN);
+            assert.strictEqual((await r.go()).text, CLEAN);
+            assert.deepStrictEqual(r.calls.map((c) => c.url), ['https://relay.example/live/some%20chan?allow_source=true', 'https://v.example/1080.m3u8', 'https://v.example/1080.m3u8']);
+            assert.strictEqual(r.calls[0].init.credentials, 'omit');
+            assert.strictEqual(r.calls[0].init.referrerPolicy, 'no-referrer');
+            assert.strictEqual(r.calls[0].init.signal, 's', 'the timeout still applies');
+        });
+        await checkAsync(file + ': polls arriving together share one relay request', async () => {
+            const r = relay(ok, { t: 1e6 });
+            await Promise.all([r.go(), r.go(), r.go()]);
+            assert.strictEqual(r.calls.filter((c) => c.url.includes('/live/')).length, 1);
+        });
+        await checkAsync(file + ': an expired relayed session is replaced within the same poll', async () => {
+            const r = relay((url, n) => n === 3 ? { status: 403, text: '' } : ok(url), { t: 1e6 });
+            await r.go();
+            assert.strictEqual((await r.go()).text, CLEAN);
+            assert.strictEqual(r.calls.filter((c) => c.url.includes('/live/')).length, 2);
+        });
+        for (const [name, bad] of [['is down', () => new Error('net')], ['answers 500', () => ({ status: 500, text: '' })], ['answers a playlist with an ad', (u) => ({ text: u.includes('/live/') ? MASTER : AD })]]) {
+            await checkAsync(file + ': relay ' + name + ': null, never a throw, and left alone for 30s', async () => {
+                const now = { t: 1e6 };
+                const r = relay(bad, now);
+                assert.strictEqual(await r.go(), null);
+                const n = r.calls.length;
+                now.t += 29000;
+                assert.strictEqual(await r.go(), null);
+                assert.strictEqual(r.calls.length, n);
+                assert.strictEqual(r.logs.length, 1, r.logs.join(' | '));
+                now.t += 2000;
+                await r.go();
+                assert.ok(r.calls.length > n);
+            });
+        }
+        check(file + ': off unless set; "true" picks the default relay, an https address with $channel is used, anything else is reported', () => {
+            const f = new Function(extractFunction(file, 'parsePlaylistRelay') + '\nreturn parsePlaylistRelay;')();
+            assert.deepStrictEqual(f(null), { url: '', invalid: false });
+            assert.deepStrictEqual(f('false'), { url: '', invalid: false });
+            assert.ok(/^https:\/\/[^/]+\/live\/\$channel\?/.test(f('true').url));
+            assert.deepStrictEqual(f(TEMPLATE), { url: TEMPLATE, invalid: false });
+            for (const bad of ['1', 'http://x.example/$channel', 'https://x.example/live/', 'javascript:$channel']) { assert.deepStrictEqual(f(bad), { url: '', invalid: true }, bad); }
+            assert.ok(/scope\.PlaylistRelay = '';/.test(extractFunction(file, 'declareOptions')));
+            assert.ok(read(file).includes('PlaylistRelay = ${JSON.stringify(PlaylistRelay)};'));
+        });
+        await checkAsync(file + ': tried before the search, and a clean answer ends both holds', async () => {
+            const src = extractFunction(file, 'processM3U8');
+            const from = src.indexOf('if (PlaylistRelay)');
+            const to = src.indexOf('let isDoingMinimalRequests = false;', from);
+            assert.ok(from !== -1 && to > from && to < src.indexOf('for (let playerTypeIndex = 0;'));
+            const run = async (setting, answer) => {
+                const si = { AllBackupsAdLadenAt: 5 };
+                const AsyncFunction = (async () => {}).constructor;
+                const out = await new AsyncFunction('PlaylistRelay', 'fetchRelayBackup', 'streamInfo', 'realFetch', 'currentResolution', 'isEnhanced', 'backupVariantByType',
+                    'let backupM3u8 = null, backupPlayerType = null, backupCommitReason = "", backupCommitHasAds = true, backupCommitFresh = true;\n' + src.slice(from, to)
+                    + '\nreturn { backupM3u8, backupPlayerType, backupCommitReason, backupCommitHasAds };')(setting, async () => answer, si, null, null, false, {});
+                return { out, si };
+            };
+            const hit = await run(TEMPLATE, { text: CLEAN, variant: 'v' });
+            assert.deepStrictEqual(hit.out, { backupM3u8: CLEAN, backupPlayerType: 'relay', backupCommitReason: 'clean', backupCommitHasAds: false });
+            assert.strictEqual(hit.si.AllBackupsAdLadenAt, 0);
+            for (const miss of [await run(TEMPLATE, null), await run('', { text: CLEAN, variant: 'v' })]) {
+                assert.strictEqual(miss.out.backupM3u8, null);
+                assert.strictEqual(miss.si.AllBackupsAdLadenAt, 5);
+            }
         });
     }
 }

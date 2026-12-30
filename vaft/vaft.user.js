@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      68.5.146
+// @version      68.5.147
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 232;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 233;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -123,6 +123,7 @@
         scope.EarlyReleaseSkipReload = true;// Default on since v68.5.84 (opt out: twitchAdSolutions_earlyReleaseSkipReload=false; needs EarlyAdRelease): after a break whose main playlist was released, skip the end-of-break hard reload; the page reloads after all if playback has not resumed 4s later
         scope.BackupTokensSignedOut = true;// Default on since 68.5.126 / 715.0.87 (opt out: twitchAdSolutions_backupTokensSignedOut=false): request BACKUP stream tokens without the login (no Authorization, Client-Integrity or Client-Session-Id, and a separate random X-Device-Id), as vaft did by accident until v68.5.29. On 2026-12-09 a signed-in viewer with it on got a clean full-quality site backup at once on two breaks, each backup given its own short ad rather than the account's break; signed-in without it, every backup had the main stream's ad (#338, #370). The page's own stream and the ad-tracking events stay signed in
         scope.SignedOutDeviceID = null;// The device ID sent with signed-out backup tokens: random, made on first use, kept for the worker's lifetime like a real signed-out viewer's
+        scope.PlaylistRelay = '';// Off unless twitchAdSolutions_playlistRelay is set: address of a third-party server that opens the stream from a country without ads. It sees the viewer's IP address and the channel name.
         scope.LiveMarkerBreakEnd = true;// Default on since v68.5.76 (opt out: twitchAdSolutions_liveMarkerBreakEnd=false): count a poll as clean once Twitch's live marker proves the stitched ads are over, instead of waiting ~30s for the held ad block to age out
         scope.DisableAdSpoofing = true;// Default OFF (was ON through v68.2.0). The always-100%-watched + audible + visible spoof beacon pattern may itself fingerprint as anomalous and trigger detection escalation (CSAI reaching the committed backup) — observed correlation in field + TTV-AB maintainer hypothesis. Spoof-accepted (no GQL rejection) does NOT prove not-fingerprinted; Twitch can 200-OK while using the beacon pattern as silent detection input. Opt in by setting twitchAdSolutions_disableAdSpoofing=false to re-enable the GQL ad-tracking beacons (video_ad_impression, video_ad_quartile_complete x 4, video_ad_pod_complete).
         scope.RecoverFromSilentMute = true;// On hard reload, if the element is already muted but vaft has successfully unmuted at any point earlier this session, treat it as a silent Twitch re-mute and recover via the backstop. Default on; set twitchAdSolutions_recoverFromSilentMute=false to disable (useful for users who deliberately mute mid-session).
@@ -239,7 +240,8 @@
             LastCommittedBackupPlayerType: null,
             AllBackupsAdLadenAt: 0,
             MainHeldForAdsAt: 0,// main held through the ad because the backup on offer is a separate session numbered far behind it
-            BackupRenumber: null,// { type, offset } of the backup renumbered into main's numbering this break
+            BackupRenumber: null,// { type, offset, pinned } of the backup renumbered into main's numbering this break (pinned: set while main listed no segment)
+            Relay: { master: '', pending: null, failedAt: 0 },// the playlist relay's stream list for this channel (fetchRelayBackup)
             HeldSessionRecheck: null,// the hold's recheck of this break's ad-laden sessions: { sessions: Map<type, session>, counts for the end-of-break line }
             LoggedEarlyReloadSkipThisBreak: false,
             EarlyReleasedSources: new Set(),// EarlyAdRelease: playlists ('main' or a backup type) released this break; a released one stays released
@@ -477,6 +479,13 @@
     // Replace window.Worker to intercept Twitch's video worker and inject ad-blocking logic
     let injectedBlobUrl = null;
     let originalRevokeObjectURL = null;
+    // twitchAdSolutions_playlistRelay: 'true' for the default relay (a public luminous-ttv server), or the address of another.
+    function parsePlaylistRelay(value) {
+        if (value === null || value === '' || value === 'false') { return { url: '', invalid: false }; }
+        if (value === 'true') { return { url: 'https://as.luminous.dev/live/$channel?allow_source=true&allow_audio_only=true&fast_bread=true', invalid: false }; }
+        const valid = /^https:\/\/[^/$\s]+\/\S*\$channel/.test(value);
+        return { url: valid ? value : '', invalid: !valid };
+    }
     function hookWindowWorker() {
         // Prevent Twitch from revoking our injected worker blob URL
         if (!URL.revokeObjectURL.__tasMasked) {
@@ -527,6 +536,7 @@
                     ${describeBackupSwitch.toString()}
                     ${renumberBackupPlaylist.toString()}
                     ${allowHeldRecheckRound.toString()}
+                    ${fetchRelayBackup.toString()}
                     ${noteSignedOutBackupFailure.toString()}
                     ${fetchWithTimeout.toString()}
                     ${removeClientSideAdSlotMarkers.toString()}
@@ -571,6 +581,7 @@
                     EarlyAdRelease = ${EarlyAdRelease};
                     EarlyReleaseSkipReload = ${EarlyReleaseSkipReload};
                     BackupTokensSignedOut = ${BackupTokensSignedOut};
+                    PlaylistRelay = ${JSON.stringify(PlaylistRelay)};
                     CapturePlaylists = ${CapturePlaylists};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
                     GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
@@ -2161,7 +2172,9 @@
     // never change number under the player. Segments that would be numbered below 0 are dropped, at least 2 being left.
     // Same idea as chardido/twizen-adblock's Timeline. Returns { text, offset }, or null when the two cannot be lined up.
     // Serialized into the worker blob.
-    function renumberBackupPlaylist(mainText, backupText, prevOffset) {
+    // Twitch can list no segment at all on main during an ad (2026-12-30, Firefox: newest segment "#0"). There is no time to
+    // line up with then, so the backup starts at main's number, and that offset is kept as it is (pinned) for the break.
+    function renumberBackupPlaylist(mainText, backupText, prevOffset, prevPinned) {
         const read = (text) => {
             if (typeof text !== 'string') { return null; }
             const seq = parseInt((text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
@@ -2189,12 +2202,17 @@
         };
         const m = read(mainText);
         const b = read(backupText);
-        if (!m || !b) { return null; }
-        const mainLast = m.seq + m.segs.length - 1;
+        const mainSeq = typeof mainText === 'string' ? parseInt((mainText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10) : NaN;
+        const mainEmpty = Number.isFinite(mainSeq) && !/^#EXTINF:/m.test(mainText);
+        if (!b || (!m && !mainEmpty)) { return null; }
+        const pinned = typeof prevOffset === 'number' && prevPinned === true && b.seq - prevOffset >= 0;
         const backupLast = b.seq + b.segs.length - 1;
         const segSecs = b.segs.map((s) => s.secs).sort((x, y) => x - y)[b.segs.length >> 1] || 2;
-        let offset = backupLast - mainLast + Math.round((m.newest.start - b.newest.start) / 1000 / segSecs);
-        if (typeof prevOffset === 'number' && Math.abs(offset - prevOffset) <= 5) {
+        let offset = pinned ? prevOffset : mainEmpty ? b.seq - mainSeq
+            : backupLast - (m.seq + m.segs.length - 1) + Math.round((m.newest.start - b.newest.start) / 1000 / segSecs);
+        if (pinned || mainEmpty) {
+            // nothing on main to check it against
+        } else if (typeof prevOffset === 'number' && Math.abs(offset - prevOffset) <= 5) {
             offset = prevOffset;
         } else {
             offset = Math.min(offset, backupLast - Math.min(2, b.segs.length) + 1);
@@ -2218,7 +2236,51 @@
                 out.push(l);
             }
         }
-        return { text: out.join('\n'), offset: offset };
+        return { text: out.join('\n'), offset: offset, pinned: pinned || mainEmpty };
+    }
+    // An ad-free playlist through a relay (opt-in, PlaylistRelay): a server that requests the stream list from a country where
+    // Twitch sells no ads, as luminous-ttv does. Asked once per session; the playlists and video then come from Twitch itself.
+    // It is sent the channel name only: no login, cookies or page address. Any failure, or a playlist with an ad, returns null
+    // and leaves the relay alone for 30s, so the normal search goes on. Serialized into the worker blob.
+    async function fetchRelayBackup(realFetch, streamInfo, relayTemplate, resolutionInfo, blankedForSwap) {
+        const relay = streamInfo.Relay;
+        if (relay.failedAt && Date.now() - relay.failedAt < 30000) { return null; }
+        let problem = '';
+        // Second pass: a stream list kept from earlier may have expired.
+        for (let pass = 0; pass < 2; pass++) {
+            const kept = !!relay.master;
+            try {
+                if (!kept) {
+                    if (!relay.pending) {
+                        const relayFetch = (url, init) => realFetch(url, Object.assign({ credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store' }, init));
+                        relay.pending = fetchWithTimeout(relayFetch, relayTemplate.replace('$channel', () => encodeURIComponent(streamInfo.ChannelName)), 5000, 'Playlist relay').then((r) => {
+                            if (r.status !== 200) { throw new Error('HTTP ' + r.status); }
+                            return r.text();
+                        });
+                    }
+                    const pending = relay.pending;
+                    try { relay.master = await pending; } finally { if (relay.pending === pending) { relay.pending = null; } }
+                }
+                const master = relay.master;
+                const url = getStreamUrlForResolution(master, resolutionInfo, streamInfo, blankedForSwap);
+                const response = await fetchWithTimeout(realFetch, url, 5000, 'Relayed playlist');
+                if (response.status !== 200) { throw new Error('playlist HTTP ' + response.status); }
+                const text = absolutizePlaylistUris(await response.text(), url);
+                if (hasAdTags(text)) { throw new Error('its stream has an ad too'); }
+                if (!/^#EXTINF:/m.test(text)) { throw new Error('no segment listed'); }
+                relay.failedAt = 0;
+                return { text: text, variant: describeVariant(master, url) };
+            } catch (err) {
+                problem = err && err.message || String(err);
+                relay.master = '';
+                if (!kept) { break; }
+            }
+        }
+        if (!relay.failedAt || Date.now() - relay.failedAt >= 30000) {
+            relay.failedAt = Date.now();
+            console.log('[AD DEBUG] Playlist relay not usable (' + problem + ') — searching Twitch\'s own streams, relay tried again in 30s');
+        }
+        return null;
     }
     // Whether a round of the held-session recheck may start: at most 2 in any second. A player stalled on a blanked ad can ask
     // for its playlist over 10 times a second, and each poll rechecked up to 4 sessions: 1820 requests in 34s on 2026-12-30.
@@ -2857,6 +2919,19 @@
             let backupCommitHasAds = false;
             let backupCommitFresh = false;// the committed playlist came from a token fetched on this search (a new session)
             let fallbackHasAds = false;
+            // The relay first, also while a backup or main is held: it is one request and opens no session of the viewer's own.
+            if (PlaylistRelay) {
+                const relayed = await fetchRelayBackup(realFetch, streamInfo, PlaylistRelay, currentResolution, isEnhanced && !!streamInfo.ModifiedM3U8 && streamInfo.IsUsingModifiedM3U8);
+                if (relayed) {
+                    backupPlayerType = 'relay';
+                    backupM3u8 = relayed.text;
+                    backupVariantByType[backupPlayerType] = relayed.variant;
+                    backupCommitReason = 'clean';
+                    backupCommitHasAds = false;
+                    backupCommitFresh = false;
+                    streamInfo.AllBackupsAdLadenAt = 0;
+                }
+            }
             let isDoingMinimalRequests = false;
             if (streamInfo.LastPlayerReload > Date.now() - PlayerReloadMinimalRequestsTime) {
                 // When doing player reload there are a lot of requests which causes the backup stream to load in slow. Briefly prefer using a single version to prevent long delays
@@ -3374,18 +3449,25 @@
                 const renumBackup = parseInt((backupM3u8.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
                 const renumMainEnd = renumMain + (textStr.match(/^#EXTINF:/gm) || []).length;
                 const renumBackupEnd = renumBackup + (backupM3u8.match(/^#EXTINF:/gm) || []).length;
-                if (renumbered || renumBackup < renumMain - 10 || renumBackupEnd > renumMainEnd + 10) {
-                    const result = renumberBackupPlaylist(textStr, backupM3u8, renumbered ? renumbered.offset : null);
+                // Numbers set without main hold for the break: a further type follows on from what was last served.
+                const pinnedBreak = !!(streamInfo.BackupRenumber && streamInfo.BackupRenumber.pinned);
+                const follow = pinnedBreak && !renumbered && streamInfo.LastServedBackupM3u8 ? streamInfo.LastServedBackupM3u8 : textStr;
+                if (renumbered || pinnedBreak || renumBackup < renumMain - 10 || renumBackupEnd > renumMainEnd + 10) {
+                    const result = renumberBackupPlaylist(follow, backupM3u8, renumbered ? renumbered.offset : null, pinnedBreak);
                     if (result) {
                         backupM3u8 = result.text;
-                        streamInfo.BackupRenumber = { type: backupPlayerType, offset: result.offset };
+                        streamInfo.BackupRenumber = { type: backupPlayerType, offset: result.offset, pinned: pinnedBreak || result.pinned };
                         if (!streamInfo.BreakCommitNotes.has('renumbered:' + backupPlayerType)) {
                             streamInfo.BreakCommitNotes.add('renumbered:' + backupPlayerType);
-                            console.log('[AD DEBUG] Clean ' + backupPlayerType + ' backup renumbered to follow main: its newest segment #' + (renumBackupEnd - 1) + ' is served as #' + (renumBackupEnd - 1 - result.offset) + ', main\'s is #' + (renumMainEnd - 1));
+                            console.log('[AD DEBUG] Clean ' + backupPlayerType + ' backup renumbered to follow main: its newest segment #' + (renumBackupEnd - 1) + ' is served as #' + (renumBackupEnd - 1 - result.offset) + (renumMainEnd > renumMain ? ', main\'s is #' + (renumMainEnd - 1) : ', main lists no segment'));
                         }
                     }
                 }
             }
+            // Numbered without main (it listed no segment): main's numbers say nothing about what the player holds, so the check
+            // below does not apply to it.
+            const numberedApart = backupM3u8 && !backupCommitHasAds && streamInfo.BackupRenumber && streamInfo.BackupRenumber.pinned && streamInfo.BackupRenumber.type === backupPlayerType ? backupM3u8 : null;
+            if (numberedApart) { backupM3u8 = null; }
             // A backup is served only if it continues main's segment numbering. A session opened during an ad
             // gets its own pre-roll and is numbered from 0, so mid-stream it sits far behind main, and a player
             // handed it waits for numbers above the ones it already has: 2026-12-08, an embed session at 0-26
@@ -3435,6 +3517,7 @@
                 }
             }
             if (backupM3u8) { streamInfo.MainHeldForAdsAt = 0; }
+            if (numberedApart) { backupM3u8 = numberedApart; streamInfo.MainHeldForAdsAt = 0; }
             if (heldServedType && backupM3u8 && backupPlayerType === heldServedType) {
                 streamInfo.BackupEncodingsM3U8Cache[heldServedType] = heldServedMaster;// the polls that follow fetch it on this session
             } else if (heldServedType) {
@@ -3763,6 +3846,8 @@
                 // after a released main playlist, which puts the player on main's own live segments before
                 // the break ends; never on ModifiedM3U8, which only a reload undoes.
                 const endedOnMain = streamInfo.MainHeldForAdsAt > 0;// captured before the teardown zeroes it; the skipped-reload check names it
+                // Numbers set while main listed no segment do not lead into main's: only a reload puts the player back on it.
+                if (streamInfo.BackupRenumber && streamInfo.BackupRenumber.pinned) { streamInfo.EarlyReleasedSources.delete('main'); }
                 const skipReloadAfterRelease = EarlyReleaseSkipReload && EarlyAdRelease && streamInfo.EarlyReleasedSources.has('main') && !streamInfo.IsUsingModifiedM3U8;
                 // Only count toward false-positive guard if the m3u8 lacked high-confidence ad markers.
                 // Confirmed ads (with X-TV-TWITCH-AD-AD-SESSION-ID etc.) that produce 0 strips are real ads
@@ -6498,6 +6583,14 @@
         if (lsDisableBackgroundResume === 'true') {
             DisableBackgroundResume = true;
             console.log('[AD DEBUG] Background resume DISABLED via localStorage — a hidden-tab pause during ads stays paused until tab focus (A/B isolation)');
+        }
+        const lsPlaylistRelay = localStorage.getItem('twitchAdSolutions_playlistRelay');
+        const playlistRelay = parsePlaylistRelay(lsPlaylistRelay);
+        PlaylistRelay = playlistRelay.url;
+        if (playlistRelay.url) {
+            console.log('[AD DEBUG] Playlist relay ENABLED via localStorage — during ads the stream is requested through ' + new URL(playlistRelay.url).host + ', a third-party server that sees your IP address and the channel name');
+        } else if (playlistRelay.invalid) {
+            console.log('[AD DEBUG] twitchAdSolutions_playlistRelay is set to ' + JSON.stringify(lsPlaylistRelay) + ' — ignored; set it to true, or to an https address containing $channel');
         }
         const lsBackupTokensSignedOut = localStorage.getItem('twitchAdSolutions_backupTokensSignedOut');
         // Default on since 68.5.126 / 715.0.87. Only the exact string 'false' turns it off; 'true' (the old
