@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 235;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 236;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -515,6 +515,7 @@ twitch-videoad.js text/javascript
                     ${applyEarlyAdRelease.toString()}
                     ${reportUnmarkedAdSegments.toString()}
                     ${getPlaylistEdgeMs.toString()}
+                    ${getAdMsLeft.toString()}
                     ${redactPlaylistForCapture.toString()}
                     ${capturePostPoll.toString()}
                     ${armCaptureForCsai.toString()}
@@ -650,6 +651,7 @@ twitch-videoad.js text/javascript
                     if (e.data.key == 'UpdateAdBlockBanner') {
                         playerBufferState.lastWorkerPollAt = Date.now();
                         updateAdblockBanner(e.data);
+                        playerBufferState.adEndsAt = e.data.hasAds && Number.isFinite(e.data.adMsLeft) ? Date.now() + e.data.adMsLeft : 0;
                         // Every backup type had ads this break, so the worker holds one (AllBackupsAdLadenAt). The stall reloads below read this: a reload opens a fresh session with its own ad.
                         playerBufferState.allBackupsAdLaden = !!(e.data.hasAds && e.data.allBackupsAdLaden);
                         if (!e.data.hasAds) { playerBufferState.loggedAdLadenStallSkip = false; }
@@ -1359,6 +1361,28 @@ twitch-videoad.js text/javascript
             console.log('[AD DEBUG] ' + urls.length + ' segment(s) labelled as ads (' + [...labels].join(', ') + ') on a playlist with no known ad marker, so not treated as an ad. DATERANGE classes present: ' + ([...classes].join(', ') || 'none') + ' | ' + total + ' such playlist(s) this session');
         }
         return true;
+    }
+    // For the wait screen: how long until the ad's declared end, or null when unknown. The declared end is in the playlist's
+    // clock, so it is measured from the playlist edge at detection and counted down by the time since detection; when main
+    // listed no segment then (a page opened on an ad), from the first ad's own start. The whole-pod rule and the 4s are from
+    // bkmak/streamswap-twitch 8b4aa04, as is placing the screen after the <video>. Serialized into the worker blob.
+    function getAdMsLeft(streamInfo) {
+        try {
+            const end = Math.max(streamInfo.AdPodEndAt || 0, streamInfo.AdDeclaredEndAt || 0);
+            // Twitch declares a pod's ads one at a time: until the pod's own end or every ad is known, the end seen so far is
+            // only the first ads', and a countdown to it would run out mid-pod.
+            const wholePodKnown = streamInfo.AdPodEndAt > 0 || (streamInfo.AdDeclaredStarts ? streamInfo.AdDeclaredStarts.size : 0) >= (streamInfo.PodLength || 1);
+            if (!(end > 0) || !wholePodKnown || !(streamInfo.AdBreakStartedAt > 0)) { return null; }
+            let from = streamInfo.AdDetectEdgeAt > 0 ? streamInfo.AdDetectEdgeAt : Infinity;
+            if (!Number.isFinite(from)) {
+                streamInfo.AdDeclaredStarts.forEach((s) => { const t = Date.parse(s); if (t < from) { from = t; } });
+            }
+            if (!Number.isFinite(from)) { return null; }
+            // 4s on top: the break ends once two live segments follow the ad (early release).
+            return Math.max(0, (end + 4000 - from) - (Date.now() - streamInfo.AdBreakStartedAt));
+        } catch {
+            return null;
+        }
     }
     function getPlaylistEdgeMs(textStr) {
         if (typeof textStr !== 'string') { return 0; }
@@ -3965,7 +3989,8 @@ twitch-videoad.js text/javascript
             isStrippingAdSegments: streamInfo.IsStrippingAdSegments,
             numStrippedAdSegments: streamInfo.NumStrippedAdSegments,
             activeBackupPlayerType: streamInfo.ActiveBackupPlayerType,
-            allBackupsAdLaden: streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0
+            allBackupsAdLaden: streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0,
+            adMsLeft: streamInfo.IsShowingAd ? getAdMsLeft(streamInfo) : null
         });
         return textStr;
     }
@@ -4158,6 +4183,7 @@ twitch-videoad.js text/javascript
         adBreakSeenAt: 0,// when the main thread saw this break start; 0 outside a break
         inAdNudges: 0,// in-ad decoder nudges this break (at most 2)
         adBreakEndedAt: 0,// when the main thread saw the last break end; tracking runs 15s past it
+        adEndsAt: 0,// wait screen: when the ad's declared end is due (Date.now clock), 0 when unknown
         adStallSince: 0,// when the current freeze started; 0 while moving
         adStallOnsetLogged: false,
         adStallEdges: 0,// freeze-start lines this break (at most 3)
@@ -4685,6 +4711,8 @@ twitch-videoad.js text/javascript
             }
         }
         if (playerBufferState.inAdBreak || (playerBufferState.adBreakEndedAt && Date.now() - playerBufferState.adBreakEndedAt < 15000)) { trackAdBreakStall(playerForMonitoringBuffering); }
+        updateAdWaitScreen();
+        hideLeftoverAdLabels();
         // In-ad frozen-buffer-gap seek (mirrors GosuDRM/TTV-AB _trySeekPastFrozenBufferGap, #33 / v9.7.5):
         // the main buffer-stall recovery is gated !inAdBreak and the strip-recovery only fires while
         // stripping, so on a CSAI break a frozen-at-gap autoplay backup has no recovery (loading circle).
@@ -5549,6 +5577,86 @@ twitch-videoad.js text/javascript
             }
         }
     }
+    // The wait screen (AdWaitScreen): while an ad that no stream could avoid is blanked, or the playhead has stood still for
+    // 1s in a break, the player shows the channel's preview, dimmed, and how long until the ad's declared end, so a blocked
+    // ad does not look like a hang. Opt out with twitchAdSolutions_adWaitScreen = 'false'.
+    let AdWaitScreen = true;
+    function describeAdWait(msLeft, lang) {
+        const fr = typeof lang === 'string' && lang.toLowerCase().startsWith('fr');
+        if (!Number.isFinite(msLeft)) { return fr ? 'Pub bloquée · retour du direct à la fin de la pub' : 'Ad blocked · live returns when the ad ends'; }
+        const secs = Math.ceil(msLeft / 1000);
+        if (!(secs > 0)) { return fr ? 'Pub bloquée · retour du direct imminent' : 'Ad blocked · live returns any moment'; }
+        return fr ? 'Pub bloquée · retour du direct dans ' + secs + ' s' : 'Ad blocked · live returns in ' + secs + 's';
+    }
+    // Main scope; called on every banner message and monitor tick; never throws.
+    function updateAdWaitScreen() {
+        try {
+            const root = (cachedPlayerRootDiv && cachedPlayerRootDiv.isConnected) ? cachedPlayerRootDiv : document.querySelector('.video-player');
+            if (!root) { return; }
+            let el = root.querySelector('.tas-adwait-overlay');
+            const now = Date.now();
+            const frozen = playerBufferState.adStallSince > 0 && now - playerBufferState.adStallSince >= 1000;
+            const show = AdWaitScreen && !!playerBufferState.inAdBreak && playerBufferState.isLive !== false && (!!playerBufferState.allBackupsAdLaden || frozen);
+            if (!show) {
+                if (el && el.style.display !== 'none') { el.style.display = 'none'; }
+                return;
+            }
+            if (!el) {
+                el = document.createElement('div');
+                el.className = 'tas-adwait-overlay';
+                el.style.cssText = 'position:absolute;top:0;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:center;pointer-events:none;background-color:#000;background-position:center;background-size:cover;background-repeat:no-repeat;';
+                const login = String(location.pathname || '').split('/')[1] || '';
+                if (/^[A-Za-z0-9_]{2,30}$/.test(login)) {
+                    el.style.backgroundImage = 'linear-gradient(rgba(0,0,0,0.65),rgba(0,0,0,0.65)),url("https://static-cdn.jtvnw.net/previews-ttv/live_user_' + login.toLowerCase() + '-640x360.jpg")';
+                }
+                const label = document.createElement('div');
+                label.style.cssText = 'color:#fff;background-color:rgba(0,0,0,0.75);padding:10px 18px;border-radius:6px;font-size:16px;font-weight:600;';
+                el.appendChild(label);
+                // Right after the <video>: Twitch's controls are later siblings, so they stay on top.
+                const video = root.querySelector('video');
+                if (video && typeof video.after === 'function') { video.after(el); } else { root.appendChild(el); }
+            }
+            if (el.style.display === 'none') { el.style.display = 'flex'; }
+            const text = describeAdWait(playerBufferState.adEndsAt > 0 ? playerBufferState.adEndsAt - now : NaN, navigator.language);
+            if (el.children[0] && el.children[0].textContent !== text) { el.children[0].textContent = text; }
+        } catch {}
+    }
+    // Twitch's own ad label ("Ad (0:07)", "stick around to support the stream") can stay on the player after a break vaft
+    // blocked, over live video (Firefox bench, 2027-01-02: still there 12s after the break). Hidden during a break and for 60s
+    // after it, by the attributes bkmak/streamswap-twitch 2e7b32b and neamima/twitch-live-sur-pub both name; shown again
+    // after that, so an element Twitch reuses never stays hidden. Main scope; called on every monitor tick; never throws.
+    function hideLeftoverAdLabels() {
+        try {
+            const root = cachedPlayerRootDiv;
+            if (!root || !root.isConnected) { return; }
+            const active = !!playerBufferState.inAdBreak || (playerBufferState.adBreakEndedAt > 0 && Date.now() - playerBufferState.adBreakEndedAt <= 60000);
+            if (!active) {
+                if (!hideLeftoverAdLabels.any) { return; }
+                hideLeftoverAdLabels.any = false;
+                const marked = root.querySelectorAll('[data-tas-adlabel]');
+                for (let i = 0; i < marked.length; i++) {
+                    delete marked[i].dataset.tasAdlabel;
+                    marked[i].style.removeProperty('display');
+                }
+                return;
+            }
+            const labels = root.querySelectorAll('[data-a-target="video-ad-label"], [data-a-target="video-ad-countdown"], [data-test-selector="ad-banner-default-text"]');
+            let hid = 0;
+            for (let i = 0; i < labels.length; i++) {
+                if ('tasAdlabel' in labels[i].dataset) { continue; }
+                labels[i].dataset.tasAdlabel = '';
+                labels[i].style.setProperty('display', 'none', 'important');
+                hid++;
+            }
+            if (hid) {
+                hideLeftoverAdLabels.any = true;
+                if (!hideLeftoverAdLabels.logged) {
+                    hideLeftoverAdLabels.logged = true;
+                    console.log('[AD DEBUG] Hidden Twitch\'s own ad label on the player (' + hid + ' element(s))');
+                }
+            }
+        } catch {}
+    }
     function updateAdblockBanner(data) {
         if (!cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) {
             cachedPlayerRootDiv = document.querySelector('.video-player');
@@ -6001,8 +6109,10 @@ twitch-videoad.js text/javascript
                             const liveEdge = postReloadVideo.buffered.end(postReloadVideo.buffered.length - 1);
                             const drift = liveEdge - postReloadVideo.currentTime;
                             if (hardReload && drift > 5 && Number.isFinite(liveEdge) && liveEdge < 3600) {
-                                console.log('[AD DEBUG] Post-hard-reload seek to live — ' + drift.toFixed(1) + 's behind, jumping to live edge to flush A/V drift');
-                                postReloadVideo.currentTime = liveEdge;
+                                // 3s short of the end of the buffer: on it, the player has nothing left to play and stalls there
+                                // (2027-01-02: three stalls at the buffer's end after this seek; bkmak/streamswap-twitch 205a2f4).
+                                console.log('[AD DEBUG] Post-hard-reload seek to live — ' + drift.toFixed(1) + 's behind, jumping to 3s before the live edge to flush A/V drift');
+                                postReloadVideo.currentTime = liveEdge - 3;
                             } else if (drift > 2) {
                                 console.log('[AD DEBUG] Post-reload live drift correction: ' + drift.toFixed(1) + 's behind');
                                 startDriftCorrection(postReloadVideo);
@@ -6545,6 +6655,11 @@ twitch-videoad.js text/javascript
             console.log('[AD DEBUG] Signed-out backup tokens DISABLED via localStorage — backup streams are requested with your page\'s login, session and device headers');
         } else if (lsBackupTokensSignedOut !== null && lsBackupTokensSignedOut !== 'true') {
             console.log('[AD DEBUG] twitchAdSolutions_backupTokensSignedOut is set to ' + JSON.stringify(lsBackupTokensSignedOut) + ' — stays ON; set it to the exact string false to turn it off');
+        }
+        const lsAdWaitScreen = localStorage.getItem('twitchAdSolutions_adWaitScreen');
+        if (lsAdWaitScreen === 'false') {
+            AdWaitScreen = false;
+            console.log('[AD DEBUG] Wait screen during unavoidable ads DISABLED via localStorage');
         }
         const lsHideAdOverlay = localStorage.getItem('twitchAdSolutions_hideAdOverlay');
         if (lsHideAdOverlay === 'true') {

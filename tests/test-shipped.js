@@ -7851,6 +7851,198 @@ async function playlistRelay() {
 }
 
 {
+    console.log('--- Twitch\'s own ad label left on the player after a blocked break is hidden ---');
+    // 68.5.150. Firefox bench, 2027-01-02: 12s after a break the player still showed "Publicité (0:07)" over live video.
+    for (const file of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
+        const setup = (o) => {
+            const mk = (sel) => ({ sel, dataset: {}, style: { props: {}, setProperty(k, v, pr) { this.props[k] = v + (pr ? ' !' + pr : ''); }, removeProperty(k) { delete this.props[k]; } } });
+            const labels = (o.labels || ['[data-a-target="video-ad-label"]', '[data-a-target="video-ad-countdown"]', '[data-test-selector="ad-banner-default-text"]']).map(mk);
+            const asked = [];
+            const root = { isConnected: true, querySelectorAll: (sel) => { asked.push(sel); return sel === '[data-tas-adlabel]' ? labels.filter((l) => 'tasAdlabel' in l.dataset) : labels.filter((l) => sel.split(', ').includes(l.sel)); } };
+            const pbs = Object.assign({ inAdBreak: false, adBreakEndedAt: 0 }, o.pbs || {});
+            const now = { t: 500000 }, logs = [];
+            const fn = new Function('playerBufferState', 'cachedPlayerRootDiv', 'Date', 'console', extractFunction(file, 'hideLeftoverAdLabels') + '\nreturn hideLeftoverAdLabels;')(
+                pbs, o.noRoot ? null : root, { now: () => now.t }, { log: (m) => logs.push(String(m)) });
+            return { fn, labels, pbs, now, logs, asked };
+        };
+        const hidden = (t) => t.labels.filter((l) => l.style.props.display === 'none !important').length;
+        check(file + ': hidden during a break and for 60s after it, by their three known attributes, logged once', () => {
+            const t = setup({ pbs: { inAdBreak: true } });
+            t.fn();
+            assert.strictEqual(hidden(t), 3);
+            assert.deepStrictEqual(t.logs, ['[AD DEBUG] Hidden Twitch\'s own ad label on the player (3 element(s))']);
+            t.pbs.inAdBreak = false; t.pbs.adBreakEndedAt = t.now.t; t.now.t += 59000;
+            t.fn(); t.fn();
+            assert.strictEqual(hidden(t), 3);
+            assert.strictEqual(t.logs.length, 1);
+        });
+        check(file + ': shown again once the 60s are over, so nothing stays hidden for good', () => {
+            const t = setup({ pbs: { inAdBreak: true } });
+            t.fn();
+            t.pbs.inAdBreak = false; t.pbs.adBreakEndedAt = t.now.t; t.now.t += 60001;
+            t.fn();
+            assert.strictEqual(hidden(t), 0);
+            assert.ok(t.labels.every((l) => !('tasAdlabel' in l.dataset)));
+        });
+        check(file + ': nothing is touched before any break, or without a player; never throws', () => {
+            const a = setup({}); a.fn();
+            assert.deepStrictEqual([hidden(a), a.asked.length], [0, 0]);
+            const b = setup({ noRoot: true, pbs: { inAdBreak: true } }); b.fn();
+            assert.strictEqual(hidden(b), 0);
+        });
+        check(file + ': called on every monitor tick', () => assert.ok(/updateAdWaitScreen\(\);\s*hideLeftoverAdLabels\(\);/.test(read(file))));
+    }
+    check('hideLeftoverAdLabels is identical in the release pair', () =>
+        assert.strictEqual(extractFunction('vaft/vaft.user.js', 'hideLeftoverAdLabels'), extractFunction('vaft/vaft-ublock-origin.js', 'hideLeftoverAdLabels')));
+}
+
+{
+    console.log('--- the seek to live after a hard reload keeps 3s of video to play ---');
+    // 68.5.150. It went to the very end of the buffer, so the player had nothing left: a field log (2027-01-02, Firefox) shows
+    // "5.7s behind, jumping to live edge", then the playhead stalling at the buffer's end three times (8.0s, 9.9s of 10, 30.0s
+    // of 30). bkmak/streamswap-twitch 205a2f4 measured a 3.6s freeze on every such return and keeps 3s.
+    for (const file of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
+        const run = (ct, end, hard, ready) => {
+            const src = extractFunction(file, 'doTwitchPlayerTask');
+            const from = src.indexOf('if (postReloadVideo && postReloadVideo.buffered.length > 0 && postReloadVideo.readyState >= 3) {');
+            const to = src.indexOf('} catch {}', from);
+            assert.ok(from !== -1 && to > from, 'block not found');
+            const video = { currentTime: ct, readyState: ready === undefined ? 4 : ready, buffered: { length: 1, end: () => end } };
+            const logs = [], drift = [];
+            new Function('postReloadVideo', 'hardReload', 'console', 'startDriftCorrection', src.slice(from, to))(video, hard, { log: (m) => logs.push(String(m)) }, (v) => drift.push(v));
+            return { at: video.currentTime, logs, drift: drift.length };
+        };
+        check(file + ': over 5s behind after a hard reload: it lands 3s before the end of the buffer, not on it', () => {
+            const r = run(4.3, 10, true);
+            assert.strictEqual(r.at, 7);
+            assert.strictEqual(r.logs.length, 1);
+            assert.ok(/^\[AD DEBUG\] Post-hard-reload seek to live — 5\.7s behind, jumping to 3s before the live edge/.test(r.logs[0]), r.logs[0]);
+            assert.strictEqual(r.drift, 0);
+        });
+        check(file + ': unchanged otherwise: gradual catch-up from 2s to 5s or after a soft reload, nothing under 2s or before the player is ready', () => {
+            assert.deepStrictEqual([run(6, 10, true).at, run(6, 10, true).drift], [6, 1]);
+            assert.deepStrictEqual([run(2, 10, false).at, run(2, 10, false).drift], [2, 1]);
+            assert.deepStrictEqual([run(9, 10, true).at, run(9, 10, true).drift], [9, 0]);
+            assert.deepStrictEqual([run(1, 10, true, 2).at, run(1, 10, true, 2).drift], [1, 0]);
+            assert.deepStrictEqual([run(1, 5000, true).at, run(1, 5000, true).drift], [1, 1], 'a buffer end over an hour is not trusted');
+        });
+    }
+}
+
+{
+    console.log('--- wait screen: an ad that cannot be avoided shows a countdown, not a bare black picture ---');
+    // 68.5.150. Field reports (2027-01-01) read the blanked picture of an unavoidable ad as a hang.
+    for (const file of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
+        const msLeft = (si, now) => new Function('Date', extractFunction(file, 'getAdMsLeft') + '\nreturn getAdMsLeft;')({ now: () => now, parse: Date.parse })(si);
+        const T = Date.parse('2030-01-01T10:00:00.000Z');
+        check(file + ': time left = the declared end past the edge at detection, less the time since detection', () => {
+            // Detected with the playlist edge 4s before the ad starts; the ad is 30s; 10s have passed.
+            // The 4s on top are the two live segments the break waits for after the ad (early release).
+            const si = { PodLength: 1, AdPodEndAt: 0, AdDeclaredEndAt: T + 30000, AdDetectEdgeAt: T - 4000, AdBreakStartedAt: 5000, AdDeclaredStarts: new Set(['2030-01-01T10:00:00.000Z']) };
+            assert.strictEqual(msLeft(si, 15000), 28000);
+            assert.strictEqual(msLeft(Object.assign({}, si, { AdPodEndAt: T + 50000 }), 15000), 48000, 'the pod end when it is later');
+            assert.strictEqual(msLeft(si, 5000 + 60000), 0, 'never negative');
+            // A pod of 3 with one ad declared and no pod end: the end known so far is the first ad's, so no figure.
+            assert.strictEqual(msLeft(Object.assign({}, si, { PodLength: 3 }), 15000), null);
+            assert.strictEqual(msLeft(Object.assign({}, si, { PodLength: 3, AdPodEndAt: T + 90000 }), 15000), 88000);
+        });
+        check(file + ': with no edge at detection (main lists no segment) it counts from the first ad\'s start', () => {
+            const si = { PodLength: 2, AdPodEndAt: 0, AdDeclaredEndAt: T + 20000, AdDetectEdgeAt: 0, AdBreakStartedAt: 5000, AdDeclaredStarts: new Set(['2030-01-01T10:00:15.000Z', '2030-01-01T10:00:00.000Z']) };
+            assert.strictEqual(msLeft(si, 8000), 21000);
+        });
+        check(file + ': unknown is null, and it never throws', () => {
+            for (const si of [{ AdDeclaredEndAt: 0, AdPodEndAt: 0 }, { AdPodEndAt: T, AdDetectEdgeAt: 0, AdBreakStartedAt: 5, AdDeclaredStarts: new Set() },
+                { AdPodEndAt: T, AdDetectEdgeAt: T - 1, AdBreakStartedAt: 0, AdDeclaredStarts: new Set() }, null]) {
+                assert.strictEqual(msLeft(si, 9000), null);
+            }
+        });
+        check(file + ': getAdMsLeft is serialized into the worker and sent with the banner message', () => {
+            const src = read(file);
+            assert.ok(src.includes('${getAdMsLeft.toString()}'));
+            assert.ok(/allBackupsAdLaden: streamInfo\.AllBackupsAdLadenAt > 0 \|\| streamInfo\.MainHeldForAdsAt > 0,\s*adMsLeft: streamInfo\.IsShowingAd \? getAdMsLeft\(streamInfo\) : null/.test(src));
+        });
+        const text = (ms, lang) => new Function(extractFunction(file, 'describeAdWait') + '\nreturn describeAdWait;')()(ms, lang);
+        check(file + ': the text counts whole seconds up, in French for a French browser', () => {
+            assert.strictEqual(text(12300, 'en-US'), 'Ad blocked · live returns in 13s');
+            assert.strictEqual(text(12300, 'fr-FR'), 'Pub bloquée · retour du direct dans 13 s');
+            assert.strictEqual(text(0, 'en'), 'Ad blocked · live returns any moment');
+            assert.strictEqual(text(-5, 'fr'), 'Pub bloquée · retour du direct imminent');
+            assert.strictEqual(text(NaN, 'en'), 'Ad blocked · live returns when the ad ends');
+            assert.strictEqual(text(null, 'fr'), 'Pub bloquée · retour du direct à la fin de la pub');
+            assert.strictEqual(text(5000, undefined), 'Ad blocked · live returns in 5s');
+        });
+        // The screen itself, on a fake page.
+        const page = (o) => {
+            const made = [];
+            const mk = () => { const el = { style: {}, children: [], className: '', textContent: '', appendChild(c) { this.children.push(c); c.parent = this; }, querySelector(sel) { return this.children.find((c) => '.' + c.className === sel) || null; }, isConnected: true }; made.push(el); return el; };
+            const root = mk();
+            const pbs = Object.assign({ inAdBreak: true, isLive: true, allBackupsAdLaden: false, adStallSince: 0, adEndsAt: 0 }, o.pbs || {});
+            const now = { t: 100000 };
+            const fn = new Function('playerBufferState', 'document', 'navigator', 'location', 'Date', 'AdWaitScreen', 'describeAdWait', 'cachedPlayerRootDiv',
+                extractFunction(file, 'updateAdWaitScreen') + '\nreturn updateAdWaitScreen;')(
+                pbs, { querySelector: (sel) => (sel === '.video-player' && !o.noPlayer ? root : null), createElement: mk }, { language: o.lang || 'en' }, { pathname: o.path || '/Some_Chan' }, { now: () => now.t },
+                o.off ? false : true, (ms, lang) => 'T:' + (Number.isFinite(ms) ? Math.round(ms) : 'x') + ':' + lang, null);
+            const screen = () => root.querySelector('.tas-adwait-overlay');
+            return { fn, root, pbs, now, screen, made };
+        };
+        check(file + ': shown while every backup has ads, with the time left and the channel preview behind it', () => {
+            const p = page({ pbs: { allBackupsAdLaden: true, adEndsAt: 112000 } });
+            p.fn();
+            const el = p.screen();
+            assert.ok(el && el.style.display !== 'none');
+            assert.ok(el.style.cssText.includes('pointer-events:none'), 'clicks go through to the player');
+            assert.ok(el.style.backgroundImage.includes('https://static-cdn.jtvnw.net/previews-ttv/live_user_some_chan-640x360.jpg'), el.style.backgroundImage);
+            assert.strictEqual(el.children[0].textContent, 'T:12000:en');
+            p.now.t += 5000; p.fn();
+            assert.strictEqual(el.children[0].textContent, 'T:7000:en');
+            assert.strictEqual(p.root.children.length, 1, 'one screen, reused');
+        });
+        check(file + ': placed right after the <video>, so Twitch\'s controls stay on top of it', () => {
+            const p = page({ pbs: { allBackupsAdLaden: true } });
+            const placed = [];
+            const video = { className: 'v', after: (el) => { placed.push(el); p.root.children.push(el); } };
+            const find = p.root.querySelector.bind(p.root);
+            p.root.querySelector = (sel) => (sel === 'video' ? video : find(sel));
+            p.fn();
+            assert.strictEqual(placed.length, 1);
+            assert.strictEqual(placed[0].className, 'tas-adwait-overlay');
+        });
+        check(file + ': shown after 1s of frozen playhead in a break; hidden as soon as it moves or the break ends', () => {
+            const p = page({ pbs: { adStallSince: 99500 } });
+            p.fn();
+            assert.strictEqual(p.screen(), null, '0.5s frozen: nothing yet');
+            p.now.t = 100600; p.fn();
+            assert.ok(p.screen().style.display !== 'none');
+            assert.strictEqual(p.screen().children[0].textContent, 'T:x:en', 'no declared end: unknown');
+            p.pbs.adStallSince = 0; p.fn();
+            assert.strictEqual(p.screen().style.display, 'none');
+            p.pbs.allBackupsAdLaden = true; p.fn();
+            assert.ok(p.screen().style.display !== 'none');
+            p.pbs.inAdBreak = false; p.fn();
+            assert.strictEqual(p.screen().style.display, 'none');
+        });
+        check(file + ': never when turned off, outside a live stream, or without a player; an odd channel path gets no preview', () => {
+            for (const o of [{ off: true }, { pbs: { isLive: false } }, { noPlayer: true }]) {
+                const p = page(Object.assign({}, o, { pbs: Object.assign({ allBackupsAdLaden: true }, o.pbs || {}) }));
+                p.fn();
+                assert.strictEqual(p.screen(), null);
+            }
+            const odd = page({ path: '/bad"name/x', pbs: { allBackupsAdLaden: true } });
+            odd.fn();
+            assert.ok(odd.screen() && !String(odd.screen().style.backgroundImage || '').includes('jtvnw'));
+        });
+        check(file + ': the option is read from localStorage; only the exact string false turns it off', () => {
+            const src = read(file);
+            assert.ok(/localStorage\.getItem\('twitchAdSolutions_adWaitScreen'\)/.test(src));
+            assert.ok(/lsAdWaitScreen === 'false'\) \{\s*AdWaitScreen = false;/.test(src));
+        });
+    }
+    check('the wait-screen helpers are identical in the release pair', () => {
+        for (const fn of ['getAdMsLeft', 'describeAdWait', 'updateAdWaitScreen']) { assert.strictEqual(extractFunction('vaft/vaft.user.js', fn), extractFunction('vaft/vaft-ublock-origin.js', fn), fn); }
+    });
+}
+
+{
     console.log('--- a player Twitch ended just after an ad break is restarted, not taken as a user pause ---');
     // 68.5.149: on 2027-01-01 (Firefox, defendintelligence and low4n, page-open prerolls served from a blanked backup) the
     // player reached Ended ~1s after the break, the pause was recorded as the viewer's, and the picture stayed still.
