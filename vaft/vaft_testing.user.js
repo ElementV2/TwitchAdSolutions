@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft-testing)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      715.0.106
+// @version      715.0.107
 // @description  Multiple solutions for blocking Twitch ads (vaft testing variant)
 // @updateURL    https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
 // @downloadURL  https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft_testing.user.js
@@ -48,7 +48,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 821;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 822;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -2522,9 +2522,11 @@
                 const leftoverEnd = leftoverWindow.starts.length === textStr.split('CLASS="twitch-stitched-ad"').length - 1 ? leftoverWindow.endMs : 0;
                 const firstPdt = textStr.match(/#EXT-X-PROGRAM-DATE-TIME:([^\n]+)/);
                 const firstMs = firstPdt ? Date.parse(firstPdt[1].trim()) : NaN;
-                if (leftoverEnd > 0 && firstMs >= leftoverEnd) {
+                // 2 ms of allowance: DURATION is printed rounded, so START-DATE + DURATION can land 1 ms after the first live
+                // segment (2027-01-01 capture: 23:53:10.450 against 23:53:10.449), and the break then ran 34s too long.
+                if (leftoverEnd > 0 && firstMs >= leftoverEnd - 2) {
                     adOver.over = true;
-                    if (!streamInfo.LiveMarkerCleanPolls) { console.log('[AD DEBUG] Ad markers listed with no ad segment, every ad ended ' + ((firstMs - leftoverEnd) / 1000).toFixed(1) + 's before the playlist\'s first segment — leftovers of a finished break, not a new one'); }
+                    if (!streamInfo.LiveMarkerCleanPolls) { console.log('[AD DEBUG] Ad markers listed with no ad segment, every ad ended ' + (Math.max(0, firstMs - leftoverEnd) / 1000).toFixed(1) + 's before the playlist\'s first segment — leftovers of a finished break, not a new one'); }
                 }
             }
             if (adOver.over) {

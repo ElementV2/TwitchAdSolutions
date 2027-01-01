@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 236;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 237;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -2153,7 +2153,9 @@ twitch-videoad.js text/javascript
         // Mid-stream a clean backup stream comes first: the player has played up to main's newest segment and the recording
         // ends before it, so it would wait for the recording's next 10s segment. Served there once every backup type had
         // ads, and then for the rest of the break.
-        if (streamInfo.IsMidroll && !(streamInfo.AllBackupsAdLadenAt > 0) && !(streamInfo.BackupRenumber && streamInfo.BackupRenumber.type === 'replay')) { return null; }
+        // Main held through the ad counts as that too: the hold clears AllBackupsAdLadenAt (three real midrolls on 2027-01-02
+        // stood still 29s each with the recording never asked).
+        if (streamInfo.IsMidroll && !(streamInfo.AllBackupsAdLadenAt > 0) && !(streamInfo.MainHeldForAdsAt > 0) && !(streamInfo.BackupRenumber && streamInfo.BackupRenumber.type === 'replay')) { return null; }
         if (rp.failedAt && Date.now() - rp.failedAt < rp.retryMs) { return null; }
         try {
             if (!rp.master) {
@@ -2571,9 +2573,11 @@ twitch-videoad.js text/javascript
                 const leftoverEnd = leftoverWindow.starts.length === textStr.split('CLASS="twitch-stitched-ad"').length - 1 ? leftoverWindow.endMs : 0;
                 const firstPdt = textStr.match(/#EXT-X-PROGRAM-DATE-TIME:([^\n]+)/);
                 const firstMs = firstPdt ? Date.parse(firstPdt[1].trim()) : NaN;
-                if (leftoverEnd > 0 && firstMs >= leftoverEnd) {
+                // 2 ms of allowance: DURATION is printed rounded, so START-DATE + DURATION can land 1 ms after the first live
+                // segment (2027-01-01 capture: 23:53:10.450 against 23:53:10.449), and the break then ran 34s too long.
+                if (leftoverEnd > 0 && firstMs >= leftoverEnd - 2) {
                     adOver.over = true;
-                    if (!streamInfo.LiveMarkerCleanPolls) { console.log('[AD DEBUG] Ad markers listed with no ad segment, every ad ended ' + ((firstMs - leftoverEnd) / 1000).toFixed(1) + 's before the playlist\'s first segment — leftovers of a finished break, not a new one'); }
+                    if (!streamInfo.LiveMarkerCleanPolls) { console.log('[AD DEBUG] Ad markers listed with no ad segment, every ad ended ' + (Math.max(0, firstMs - leftoverEnd) / 1000).toFixed(1) + 's before the playlist\'s first segment — leftovers of a finished break, not a new one'); }
                 }
             }
             if (adOver.over) {
@@ -5596,7 +5600,10 @@ twitch-videoad.js text/javascript
             let el = root.querySelector('.tas-adwait-overlay');
             const now = Date.now();
             const frozen = playerBufferState.adStallSince > 0 && now - playerBufferState.adStallSince >= 1000;
-            const show = AdWaitScreen && !!playerBufferState.inAdBreak && playerBufferState.isLive !== false && (!!playerBufferState.allBackupsAdLaden || frozen);
+            // Past the ad's declared end a moving playhead means live video is back, while the break itself can go on for a
+            // while (leftover markers): the screen then shows only over a picture that stands still.
+            const over = playerBufferState.adEndsAt > 0 && now >= playerBufferState.adEndsAt;
+            const show = AdWaitScreen && !!playerBufferState.inAdBreak && playerBufferState.isLive !== false && ((!!playerBufferState.allBackupsAdLaden && !over) || frozen);
             if (!show) {
                 if (el && el.style.display !== 'none') { el.style.display = 'none'; }
                 return;
@@ -5647,6 +5654,28 @@ twitch-videoad.js text/javascript
                 labels[i].dataset.tasAdlabel = '';
                 labels[i].style.setProperty('display', 'none', 'important');
                 hid++;
+            }
+            // The label sits in one child of the player's overlay with the "Ad" badge and the ad's description, and the
+            // learn-more button is alone in another (Firefox bench, 2027-01-02). That ad layer is hidden whole, unless it
+            // also holds the controls, a video or more than one button; the learn-more child is told by its button's
+            // aria-label (French and English), since it carries no attribute of its own.
+            for (let i = 0; i < labels.length; i++) {
+                const overlay = typeof labels[i].closest === 'function' ? labels[i].closest('.video-player__overlay') : null;
+                if (!overlay) { continue; }
+                let layer = labels[i];
+                while (layer.parentElement && layer.parentElement !== overlay) { layer = layer.parentElement; }
+                const plain = (el) => !el.querySelector('[data-a-target="player-controls"]') && !el.querySelector('video') && el.querySelectorAll('button').length <= 1;
+                const kids = overlay.children;
+                for (let k = 0; k < kids.length; k++) {
+                    const kid = kids[k];
+                    if ('tasAdlabel' in kid.dataset || !plain(kid)) { continue; }
+                    const button = kid.querySelector('button');
+                    const isLearnMore = !!button && /cette publicité|about this ad\b/i.test(button.getAttribute('aria-label') || '');
+                    if (kid !== layer && !isLearnMore) { continue; }
+                    kid.dataset.tasAdlabel = '';
+                    kid.style.setProperty('display', 'none', 'important');
+                    hideLeftoverAdLabels.any = true;
+                }
             }
             if (hid) {
                 hideLeftoverAdLabels.any = true;

@@ -5004,6 +5004,20 @@ function liveMarkerBreakEnd() {
             assert.strictEqual(go(pl(['#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="2030-01-01T00:09:00.000Z"'], live14)).d.haveAdTags, true, 'no declared end');
             assert.strictEqual(go(pl([ad('2030-01-01T00:09:00.000Z', 30.241), '#EXT-X-DATERANGE:ID="stitched-ad-2",CLASS="twitch-stitched-ad",START-DATE="2030-01-01T00:10:28.000Z"'], live14)).d.haveAdTags, true, 'a new marker without DURATION beside an old one');
             assert.strictEqual(go(pl([ad('2030-01-01T00:09:00.000Z', 30.241)], live14), false).d.haveAdTags, true, 'with LiveMarkerBreakEnd off, as before');
+            // 68.5.151. Field capture (2027-01-01, Firefox, logged in, a 15.217s pre-roll at page open): the playlist right
+            // after the ad is the marker, a DISCONTINUITY and live segments only, the first dated 23:53:10.449, while START-DATE
+            // plus the printed DURATION gives 23:53:10.450. DURATION is rounded (the marker's ID carries 15.216999993s), so the
+            // first live segment read as 1 ms inside the ad, the poll as an ad still running, and the break went on until the
+            // marker left the window: 34s past the ad's end, on a backup, ending in a reload. The values below are the capture's.
+            const captured = ['#EXTM3U', '#EXT-X-VERSION:6', '#EXT-X-TARGETDURATION:5', '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-TWITCH-ELAPSED-SECS:8050.000',
+                '#EXT-X-DATERANGE:ID="stitched-ad-1798847575-15216999993",CLASS="twitch-stitched-ad",START-DATE="2027-01-01T23:52:55.233Z",DURATION=15.217,X-TV-TWITCH-AD-POD-FILLED-DURATION="15",X-TV-TWITCH-AD-ROLL-TYPE="PREROLL",X-TV-TWITCH-AD-POD-LENGTH="1",X-TV-TWITCH-AD-POD-POSITION="0"',
+                '#EXT-X-DISCONTINUITY', '#EXT-X-TWITCH-LIVE-SEQUENCE:4032'].concat(
+                Array.from({ length: 15 }, (_, i) => '#EXT-X-PROGRAM-DATE-TIME:' + new Date(Date.parse('2027-01-01T23:53:10.449Z') + i * 2000).toISOString() + '\n#EXTINF:2.000,live\nhttps://x/' + i + '.mp4')).join('\n');
+            const cap = go(captured);
+            assert.strictEqual(cap.d.haveAdTags, false, 'the captured playlist is the end of the ad, not an ad');
+            assert.deepStrictEqual(cap.logs, ["[AD DEBUG] Ad markers listed with no ad segment, every ad ended 0.0s before the playlist's first segment — leftovers of a finished break, not a new one"]);
+            // The allowance is the rounding only: a first segment 5 ms inside the ad is still an ad.
+            assert.strictEqual(go(captured.replace('DURATION=15.217', 'DURATION=15.221')).d.haveAdTags, true);
         });
     }
     // The shipped clean-poll count, sliced out of processM3U8's clean branch: a poll whose marker
@@ -7616,6 +7630,16 @@ async function replayDuringAds() {
             t.si.BackupRenumber = { type: 'site', offset: 0, pinned: false };
             assert.strictEqual(await t.go(main(5002, 14, 999)), null);
         });
+        // 68.5.151. Firefox bench, 2027-01-02, three real midrolls (jltomy, quin69, lirik): every backup got its own ~20s ad
+        // 4s after opening, main was held instead of the last-resort backup (which clears AllBackupsAdLadenAt), and the
+        // player stood still 29s each time while the recording was never asked.
+        await checkAsync(file + ': on a midroll it is also served while main is held through the ad', async () => {
+            const t = setup();
+            t.si.IsMidroll = true;
+            t.si.MainHeldForAdsAt = 777;
+            const out = await t.go(main(5000, 14, 995));
+            assert.ok(out && listed(out.text).uris.length === 2, t.logs.join(' | '));
+        });
         await checkAsync(file + ': the shipped renumbering leaves it as it is', async () => {
             const t = setup();
             const m = main(5000, 14, 995);
@@ -7890,6 +7914,61 @@ async function playlistRelay() {
             const b = setup({ noRoot: true, pbs: { inAdBreak: true } }); b.fn();
             assert.strictEqual(hidden(b), 0);
         });
+        // 68.5.151. Field capture (2027-01-02, low4n): the "Publicité" badge and the "En savoir plus" button stayed on the
+        // player. Measured in the Firefox bench the same day: the label, the countdown, the badge (a feedback button) and the
+        // ad's description ([data-a-target="ax-overlay"]) share one child of .video-player__overlay, which holds nothing
+        // else; the learn-more button is alone in another child, told apart only by its aria-label; the player's controls
+        // are in a third.
+        const overlayPage = (o) => {
+            const el = (name, attrs, kids) => {
+                const e = { name, attrs: attrs || {}, kids: kids || [], dataset: {}, parentElement: null,
+                    style: { props: {}, setProperty(k, v, pr) { this.props[k] = v + (pr ? ' !' + pr : ''); }, removeProperty(k) { delete this.props[k]; } },
+                    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+                    all() { return this.kids.reduce((acc, k) => acc.concat([k], k.all()), []); },
+                    matches(sel) { return sel.split(', ').some((one) => { const m = /^(\w+)?(?:\[([\w-]+)(?:="([^"]*)")?\])?$/.exec(one) || []; if (one === '.video-player__overlay') { return this.attrs.class === 'video-player__overlay'; }
+                        return (!m[1] || m[1] === this.name) && (!m[2] || (m[2] === 'data-tas-adlabel' ? 'tasAdlabel' in this.dataset : (m[2] in this.attrs && (m[3] === undefined || this.attrs[m[2]] === m[3])))); }); },
+                    querySelectorAll(sel) { return this.all().filter((k) => k.matches(sel)); },
+                    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+                    closest(sel) { for (let p = this; p; p = p.parentElement) { if (p.matches(sel)) { return p; } } return null; },
+                    get children() { return this.kids; } };
+                e.kids.forEach((k) => { k.parentElement = e; });
+                return e;
+            };
+            const label = el('span', { 'data-a-target': 'video-ad-label', 'data-test-selector': 'ad-banner-default-text' });
+            const countdown = el('span', { 'data-a-target': 'video-ad-countdown' });
+            const adBranch = el('div', {}, [el('div', {}, [label, countdown]), el('div', {}, [el('button', { 'aria-label': o.badgeLabel || 'Laisser un commentaire sur cette annonce' })]), el('div', { 'data-a-target': 'ax-overlay' })].concat(o.adBranchExtra ? [o.adBranchExtra(el)] : []));
+            const learnMore = el('div', {}, [el('div', {}, [el('button', { 'aria-label': o.learnLabel || 'En savoir plus sur cette publicité' })])]);
+            const extension = el('div', {}, [el('button', { 'aria-label': 'Paramètres d\'extension' }), el('button', { 'aria-label': 'Fermer' })]);
+            const unmute = el('div', {}, [el('button', { 'aria-label': 'Réactiver l\'audio (M)' })]);
+            const controls = el('div', {}, [el('div', { 'data-a-target': 'player-controls' }, [el('button', { 'aria-label': 'Pause (Espace/K)' })])]);
+            const overlay = el('div', { class: 'video-player__overlay' }, [adBranch, extension, learnMore, unmute, controls]);
+            const root = el('div', {}, [overlay]);
+            root.isConnected = true;
+            const pbs = { inAdBreak: true, adBreakEndedAt: 0 };
+            const now = { t: 500000 };
+            const fn = new Function('playerBufferState', 'cachedPlayerRootDiv', 'Date', 'console', extractFunction(file, 'hideLeftoverAdLabels') + '\nreturn hideLeftoverAdLabels;')(pbs, root, { now: () => now.t }, { log: () => {} });
+            const off = (e) => e.style.props.display === 'none !important';
+            return { fn, pbs, now, off, adBranch, learnMore, extension, unmute, controls, overlay };
+        };
+        check(file + ': the whole ad layer (badge and description included) and the learn-more button are hidden; the controls, an extension and the unmute button are not', () => {
+            const t = overlayPage({});
+            t.fn();
+            assert.deepStrictEqual([t.off(t.adBranch), t.off(t.learnMore), t.off(t.extension), t.off(t.unmute), t.off(t.controls), t.off(t.overlay)], [true, true, false, false, false, false]);
+            const en = overlayPage({ learnLabel: 'Learn more about this ad' });
+            en.fn();
+            assert.strictEqual(en.off(en.learnMore), true, 'English');
+            // Shown again 60s after the break.
+            t.pbs.inAdBreak = false; t.pbs.adBreakEndedAt = t.now.t; t.now.t += 60001;
+            t.fn();
+            assert.deepStrictEqual([t.off(t.adBranch), t.off(t.learnMore)], [false, false]);
+        });
+        check(file + ': a layer that also holds the controls, a video or several buttons is left alone', () => {
+            for (const extra of [(el) => el('div', { 'data-a-target': 'player-controls' }), (el) => el('video'), (el) => el('div', {}, [el('button', { 'aria-label': 'a' }), el('button', { 'aria-label': 'b' })])]) {
+                const t = overlayPage({ adBranchExtra: extra });
+                t.fn();
+                assert.strictEqual(t.off(t.adBranch), false);
+            }
+        });
         check(file + ': called on every monitor tick', () => assert.ok(/updateAdWaitScreen\(\);\s*hideLeftoverAdLabels\(\);/.test(read(file))));
     }
     check('hideLeftoverAdLabels is identical in the release pair', () =>
@@ -8019,6 +8098,20 @@ async function playlistRelay() {
             p.pbs.allBackupsAdLaden = true; p.fn();
             assert.ok(p.screen().style.display !== 'none');
             p.pbs.inAdBreak = false; p.fn();
+            assert.strictEqual(p.screen().style.display, 'none');
+        });
+        // 68.5.151. Field capture (2027-01-02, low4n, a midroll with main held): the ad was over and live video was playing
+        // again, but the break went on 20s more and the screen stayed over the picture with "imminent".
+        check(file + ': once the declared end has passed it is shown only while the picture stands still', () => {
+            const p = page({ pbs: { allBackupsAdLaden: true, adEndsAt: 101000 } });
+            p.fn();
+            assert.ok(p.screen().style.display !== 'none', 'before the end: shown');
+            p.now.t = 101000; p.fn();
+            assert.strictEqual(p.screen().style.display, 'none', 'the end has passed and the playhead moves: the picture is live again');
+            p.pbs.adStallSince = 101500; p.now.t = 102600; p.fn();
+            assert.ok(p.screen().style.display !== 'none', 'frozen 1.1s after the end: shown again');
+            assert.strictEqual(p.screen().children[0].textContent, 'T:-1600:en');
+            p.pbs.adStallSince = 0; p.fn();
             assert.strictEqual(p.screen().style.display, 'none');
         });
         check(file + ': never when turned off, outside a live stream, or without a player; an odd channel path gets no preview', () => {
