@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 234;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 235;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -2126,6 +2126,10 @@ twitch-videoad.js text/javascript
     // replay, restricts it, or the recording is not this broadcast's. Serialized into the worker blob.
     async function fetchReplayBackup(realFetch, streamInfo, mainText, resolutionInfo) {
         const rp = streamInfo.Replay;
+        // Mid-stream a clean backup stream comes first: the player has played up to main's newest segment and the recording
+        // ends before it, so it would wait for the recording's next 10s segment. Served there once every backup type had
+        // ads, and then for the rest of the break.
+        if (streamInfo.IsMidroll && !(streamInfo.AllBackupsAdLadenAt > 0) && !(streamInfo.BackupRenumber && streamInfo.BackupRenumber.type === 'replay')) { return null; }
         if (rp.failedAt && Date.now() - rp.failedAt < rp.retryMs) { return null; }
         try {
             if (!rp.master) {
@@ -2163,19 +2167,32 @@ twitch-videoad.js text/javascript
             }
             const lines = rp.text.split('\n');
             const segs = [];
-            let elapsed = 0, secs = NaN;
-            const startMs = Date.parse((rp.text.match(/#EXT-X-PROGRAM-DATE-TIME:(\S+)/) || [])[1] || '');
+            let elapsed = 0, secs = NaN, map = '';
+            let startMs = Date.parse((rp.text.match(/#EXT-X-PROGRAM-DATE-TIME:(\S+)/) || [])[1] || '');
             for (let i = 0; i < lines.length; i++) {
                 const l = lines[i].trim();
                 if (l.startsWith('#EXTINF:')) {
                     secs = parseFloat(l.slice(8)) || 0;
+                } else if (l.startsWith('#EXT-X-MAP:')) {
+                    // An fMP4 recording (channels that stream HEVC): the init segment its segments need.
+                    const init = (l.match(/URI="([^"]+)"/) || [])[1];
+                    map = init ? new URL(init, url).href : '';
                 } else if (l && l[0] !== '#' && Number.isFinite(secs)) {
-                    segs.push({ uri: new URL(l, url).href, secs: secs, at: elapsed });
+                    segs.push({ uri: new URL(l, url).href, secs: secs, at: elapsed, map: map });
                     elapsed += secs;
                     secs = NaN;
                 }
             }
-            if (segs.length < 2 || !Number.isFinite(startMs)) { throw new Error('its replay has no video yet'); }
+            if (segs.length < 2) { throw new Error('its replay has no video yet'); }
+            // fMP4 recordings carry no clock time: main gives its first segment's stream time beside its clock time, and the
+            // recording counts stream time from the same zero. With neither, the time is only a label (placed stays false).
+            let placed = Number.isFinite(startMs);
+            if (!placed) {
+                const mainElapsed = parseFloat((mainText.match(/#EXT-X-TWITCH-ELAPSED-SECS:([\d.]+)/) || [])[1]);
+                const mainFirstMs = Date.parse((mainText.match(/#EXT-X-PROGRAM-DATE-TIME:(\S+)/) || [])[1] || '');
+                placed = Number.isFinite(mainElapsed) && Number.isFinite(mainFirstMs);
+                startMs = placed ? mainFirstMs - mainElapsed * 1000 : Date.now() - elapsed * 1000;
+            }
             // A recording that is not this broadcast's: it has stopped growing, or ends long before main's newest segment.
             if (segs.length !== rp.count) {
                 rp.count = segs.length;
@@ -2184,7 +2201,7 @@ twitch-videoad.js text/javascript
                 throw new Error('its replay stopped growing');
             }
             const mainEdgeMs = getPlaylistEdgeMs(mainText);
-            const behindMs = mainEdgeMs > 0 ? mainEdgeMs - (startMs + elapsed * 1000) : 0;
+            const behindMs = mainEdgeMs > 0 && placed ? mainEdgeMs - (startMs + elapsed * 1000) : 0;
             if (behindMs > 120000) { throw new Error('its replay ends ' + Math.round(behindMs / 1000) + 's before the live stream'); }
             const mainSeq = parseInt((mainText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
             const mainCount = (mainText.match(/^#EXTINF:/gm) || []).length;
@@ -2196,8 +2213,11 @@ twitch-videoad.js text/javascript
                 rp.base = mainCount ? mainSeq + mainCount - lastIdx : mainSeq - (lastIdx - 1);
                 console.log('[AD DEBUG] Replay in progress served during the ad — its newest 10s segment ' + (mainEdgeMs > 0 ? 'ends ' + (Math.abs(behindMs) / 1000).toFixed(1) + 's ' + (behindMs >= 0 ? 'before' : 'after') + ' main\'s newest one starts' : 'cannot be placed against main, which lists no segment') + '; no viewer session, so no ad of its own');
             }
-            const from = lastIdx - 1;
-            const out = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:12', '#EXT-X-MEDIA-SEQUENCE:' + (from + rp.base), '#EXT-X-TWITCH-ELAPSED-SECS:' + segs[from].at.toFixed(3), '#EXT-X-TWITCH-TOTAL-SECS:' + elapsed.toFixed(3)];
+            // One init segment covers what is listed: if it changes between the last two segments, only the newest is listed.
+            const initMap = segs[lastIdx].map;
+            const from = segs[lastIdx - 1].map === initMap ? lastIdx - 1 : lastIdx;
+            const out = ['#EXTM3U', '#EXT-X-VERSION:' + (initMap ? 6 : 3), '#EXT-X-TARGETDURATION:12', '#EXT-X-MEDIA-SEQUENCE:' + (from + rp.base), '#EXT-X-TWITCH-ELAPSED-SECS:' + segs[from].at.toFixed(3), '#EXT-X-TWITCH-TOTAL-SECS:' + elapsed.toFixed(3)];
+            if (initMap) { out.push('#EXT-X-MAP:URI="' + initMap + '"'); }
             for (let k = from; k <= lastIdx; k++) {
                 out.push('#EXT-X-PROGRAM-DATE-TIME:' + new Date(startMs + segs[k].at * 1000).toISOString(), '#EXTINF:' + segs[k].secs.toFixed(3) + ',live', segs[k].uri);
             }
@@ -4289,6 +4309,35 @@ twitch-videoad.js text/javascript
             } catch {}
         }, 6000);
     }
+    // The same stop can come just after the break (2027-01-01, Firefox, page-open prerolls served from a blanked backup:
+    // Ended ~1s after the break on two channels). Recorded as the viewer's pause, the picture stayed still until a click.
+    // True when the player is Ended within 30s after a break: not the viewer's pause. Once per break, if it is still Ended
+    // 1.5s later (the end-of-break reload may be on its way), it gets a hard reload. Main scope; never throws.
+    function restartPlayerEndedAfterBreak() {
+        try {
+            const endedAt = playerBufferState.adBreakEndedAt;
+            const p = playerForMonitoringBuffering && playerForMonitoringBuffering.player;
+            if (playerBufferState.inAdBreak || !endedAt || Date.now() - endedAt > 30000 || !p || typeof p.getState !== 'function' || p.getState() !== 'Ended') { return false; }
+            if (restartPlayerEndedAfterBreak.forBreak !== endedAt && !iosSoftReload && !isOfflineNow()) {
+                restartPlayerEndedAfterBreak.forBreak = endedAt;
+                const afterSecs = ((Date.now() - endedAt) / 1000).toFixed(1);
+                clearTimeout(restartPlayerEndedAfterBreak.timer);
+                restartPlayerEndedAfterBreak.timer = setTimeout(() => {
+                    try {
+                        const pm = getPlayerAndState();
+                        const player = pm && pm.player;
+                        if (!player || typeof player.getState !== 'function' || player.getState() !== 'Ended' || playerBufferState.userPauseIntent) { return; }
+                        console.log('[AD DEBUG] Twitch\'s player ended ' + afterSecs + 's after the ad break and is still stopped — hard reload');
+                        doTwitchPlayerTask(false, true, 'early', true);
+                        logRecoveryOutcome('Ended-player reload', 6000);
+                    } catch {}
+                }, 1500);
+            }
+            return true;
+        } catch {
+            return false;
+        }
+    }
     function isOfflineNow() {
         try {
             if (DisableOfflineGuard || typeof navigator === 'undefined' || navigator.onLine !== false) { return false; }
@@ -4341,6 +4390,10 @@ twitch-videoad.js text/javascript
                         }
                         if (isPlayerEndedInAdBreak()) {
                             // Twitch's player gave up on the blanked ad: the end-of-break reload restarts it.
+                            return;
+                        }
+                        if (restartPlayerEndedAfterBreak()) {
+                            // The same stop just after the break: restarted by its own reload.
                             return;
                         }
                         if (isDocumentHidden() && !DisableBackgroundResume) {

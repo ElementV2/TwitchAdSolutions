@@ -7525,7 +7525,7 @@ async function replayDuringAds() {
             const realFetch = async (url) => {
                 calls.fetch.push(String(url));
                 if (String(url).startsWith('https://usher.ttvnw.net/vod/')) { return { status: o.usher, text: async () => MASTER }; }
-                return { status: 200, text: async () => replay(o.n) };
+                return { status: 200, text: async () => (o.replayText ? o.replayText(o.n) : replay(o.n)) };
             };
             const names = ['parseAttributes', 'videoCodecFamily', 'getStreamUrlForResolution', 'describeVariant', 'getPlaylistEdgeMs', 'fetchReplayBackup'];
             const fn = new Function('gqlRequest', 'fetchWithTimeout', 'console', 'Date',
@@ -7546,6 +7546,75 @@ async function replayDuringAds() {
             assert.ok(out.text.includes('#EXT-X-PROGRAM-DATE-TIME:2030-01-01T10:16:30.000Z'), 'the newest segment starts 990s into the recording');
             assert.ok(/#EXT-X-TWITCH-ELAPSED-SECS:980\.000/.test(out.text));
             assert.ok(/1920x1080/.test(out.variant), out.variant);
+        });
+        // The other recording format (low4n, 2027-01-01, a 1440p HEVC channel): fMP4 segments behind an init segment, and no
+        // PROGRAM-DATE-TIME. The live AVC renditions there are fMP4 too, with the same track ids and timestamps.
+        const fmp4 = (n, secondMapAt) => '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:10\n#ID3-EQUIV-TDTG:2030-01-01T10:20:00\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-TWITCH-ELAPSED-SECS:0.000\n#EXT-X-TWITCH-TOTAL-SECS:' + (n * 10) + '.000\n#EXT-X-MAP:URI="init-0.mp4"\n'
+            + Array.from({ length: n }, (_, i) => (i === secondMapAt ? '#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="init-1.mp4"\n' : '') + '#EXTINF:10.000,\n' + i + '.mp4\n').join('');
+        // Main as Twitch sends it: the first segment's stream time beside each segment's clock time.
+        const mainTimed = (seq, count, edgeSecs) => main(seq, count, edgeSecs).replace('#EXT-X-MEDIA-SEQUENCE:' + seq + '\n', '#EXT-X-MEDIA-SEQUENCE:' + seq + '\n#EXT-X-TWITCH-ELAPSED-SECS:' + (edgeSecs - (count - 1) * 2).toFixed(3) + '\n');
+        await checkAsync(file + ': an fMP4 recording is served with its init segment, timed from main\'s own clock', async () => {
+            const t = setup({ replayText: (n) => fmp4(n) });
+            const out = await t.go(mainTimed(5000, 14, 995));
+            assert.ok(out && typeof out.text === 'string', 'no playlist: ' + t.logs.join(' | '));
+            const r = listed(out.text);
+            assert.deepStrictEqual(r.uris, ['https://vod.example/a_chan_1/chunked/98.mp4', 'https://vod.example/a_chan_1/chunked/99.mp4']);
+            assert.strictEqual(r.last, 5014);
+            const lines = out.text.split('\n');
+            const mapAt = lines.indexOf('#EXT-X-MAP:URI="https://vod.example/a_chan_1/chunked/init-0.mp4"');
+            assert.ok(mapAt !== -1 && mapAt < lines.findIndex((l) => l.startsWith('#EXTINF')), 'the init segment, absolute, ahead of the first segment');
+            assert.strictEqual((out.text.match(/#EXT-X-MAP/g) || []).length, 1);
+            assert.ok(out.text.includes('#EXT-X-VERSION:6'));
+            assert.ok(out.text.includes('#EXT-X-PROGRAM-DATE-TIME:2030-01-01T10:16:20.000Z') && out.text.includes('#EXT-X-PROGRAM-DATE-TIME:2030-01-01T10:16:30.000Z'), out.text);
+        });
+        await checkAsync(file + ': fMP4: the init segment in force for the listed segments is the one given', async () => {
+            const late = setup({ replayText: (n) => fmp4(n, 50) });
+            assert.ok((await late.go(mainTimed(5000, 14, 995))).text.includes('#EXT-X-MAP:URI="https://vod.example/a_chan_1/chunked/init-1.mp4"'));
+            // The init segment changing between the two listed segments: only the newest is listed, so one init segment covers it.
+            const split = setup({ replayText: (n) => fmp4(n, 99) });
+            const out = await split.go(mainTimed(5000, 14, 995));
+            assert.deepStrictEqual(listed(out.text).uris, ['https://vod.example/a_chan_1/chunked/99.mp4']);
+            assert.ok(out.text.includes('init-1.mp4') && !out.text.includes('init-0.mp4'));
+            assert.strictEqual(listed(out.text).last, 5014);
+        });
+        await checkAsync(file + ': fMP4 with main listing no segment: still served, with a valid clock time', async () => {
+            const t = setup({ replayText: (n) => fmp4(n) });
+            const out = await t.go('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n');
+            assert.ok(out, t.logs.join(' | '));
+            assert.strictEqual(listed(out.text).uris.length, 2);
+            const pdt = (out.text.match(/#EXT-X-PROGRAM-DATE-TIME:(\S+)/) || [])[1];
+            assert.ok(Number.isFinite(Date.parse(pdt)), String(pdt));
+        });
+        await checkAsync(file + ': fMP4 from an earlier broadcast (ends over 120s before main) is refused', async () => {
+            const t = setup({ n: 50, replayText: (n) => fmp4(n) });
+            assert.strictEqual(await t.go(mainTimed(5000, 14, 995)), null);
+            assert.ok(/ends \d+s before the live stream/.test(t.logs.join('\n')), t.logs.join(' | '));
+        });
+        await checkAsync(file + ': a TS recording carries no init segment and keeps version 3', async () => {
+            const out = await setup().go(main(5000, 14, 995));
+            assert.ok(!out.text.includes('#EXT-X-MAP') && out.text.includes('#EXT-X-VERSION:3'));
+        });
+        // 68.5.149: mid-stream the player has already played up to main's newest segment, and the recording's newest 10s
+        // segment ends before that, so the player waits for the next one (a 16.4s stall in a 44s simulated break, low4n,
+        // 2027-01-01). A clean backup stream has no such wait, so the search goes first there.
+        await checkAsync(file + ': on a midroll the backup search goes first: no request, no log, no retry delay', async () => {
+            const t = setup();
+            t.si.IsMidroll = true;
+            assert.strictEqual(await t.go(main(5000, 14, 995)), null);
+            assert.deepStrictEqual([t.calls.gql.length, t.calls.fetch.length, t.logs.length, t.si.Replay.failedAt], [0, 0, 0, 0]);
+        });
+        await checkAsync(file + ': on a midroll it is served once every backup type had ads, and then kept for the break', async () => {
+            const t = setup();
+            t.si.IsMidroll = true;
+            t.si.AllBackupsAdLadenAt = 12345;
+            const out = await t.go(main(5000, 14, 995));
+            assert.ok(out && listed(out.text).uris.length === 2, t.logs.join(' | '));
+            // The call site clears the all-ad mark and records the replay as the committed source.
+            t.si.AllBackupsAdLadenAt = 0;
+            t.si.BackupRenumber = { type: 'replay', offset: 0, pinned: true };
+            assert.ok(await t.go(main(5001, 14, 997)));
+            t.si.BackupRenumber = { type: 'site', offset: 0, pinned: false };
+            assert.strictEqual(await t.go(main(5002, 14, 999)), null);
         });
         await checkAsync(file + ': the shipped renumbering leaves it as it is', async () => {
             const t = setup();
@@ -7779,6 +7848,74 @@ async function playlistRelay() {
             }
         });
     }
+}
+
+{
+    console.log('--- a player Twitch ended just after an ad break is restarted, not taken as a user pause ---');
+    // 68.5.149: on 2027-01-01 (Firefox, defendintelligence and low4n, page-open prerolls served from a blanked backup) the
+    // player reached Ended ~1s after the break, the pause was recorded as the viewer's, and the picture stayed still.
+    for (const file of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
+        const make = (env) => new Function('playerForMonitoringBuffering', 'playerBufferState', 'getPlayerAndState', 'isOfflineNow', 'doTwitchPlayerTask', 'logRecoveryOutcome', 'iosSoftReload', 'console', 'setTimeout', 'clearTimeout', 'Date',
+            extractFunction(file, 'restartPlayerEndedAfterBreak') + '\nreturn restartPlayerEndedAfterBreak;')(
+            env.noPlayer ? null : { player: env.player }, env.pbs, () => ({ player: env.player }), () => !!env.offline, (...a) => env.tasks.push(a), (...a) => env.outcomes.push(a), !!env.ios,
+            { log: (m) => env.logs.push(String(m)) }, (fn, ms) => { env.timers.push({ fn, ms }); return env.timers.length; }, () => {}, { now: () => env.now });
+        const envFor = (o) => {
+            const env = { state: o.state || 'Ended', now: 500000, tasks: [], outcomes: [], logs: [], timers: [], offline: o.offline, ios: o.ios, noPlayer: o.noPlayer,
+                pbs: { inAdBreak: !!o.inAd, adBreakEndedAt: o.endedAt === undefined ? 499000 : o.endedAt, userPauseIntent: false } };
+            env.player = { getState: () => { if (env.state === 'throw') { throw new Error('x'); } return env.state; } };
+            return env;
+        };
+        check(file + ': Ended 1s after a break is not the viewer\'s pause and gets one hard reload 1.5s later', () => {
+            const e = envFor({});
+            const fn = make(e);
+            assert.strictEqual(fn(), true);
+            assert.strictEqual(e.timers.length, 1);
+            assert.strictEqual(e.timers[0].ms, 1500);
+            assert.strictEqual(e.tasks.length, 0, 'nothing before the delay: the end-of-break reload may be on its way');
+            e.now += 1500; e.timers[0].fn();
+            assert.deepStrictEqual(e.tasks, [[false, true, 'early', true]]);
+            assert.strictEqual(e.logs.length, 1);
+            assert.ok(/^\[AD DEBUG\] Twitch's player ended 1\.0s after the ad break and is still stopped — hard reload$/.test(e.logs[0]), e.logs[0]);
+            assert.deepStrictEqual(e.outcomes, [['Ended-player reload', 6000]]);
+            // A second Ended after the same break is still not the viewer's pause, and does not reload again.
+            assert.strictEqual(fn(), true);
+            assert.strictEqual(e.timers.length, 1);
+            // After the next break it may reload once more.
+            e.pbs.adBreakEndedAt = e.now + 100; e.now += 600;
+            assert.strictEqual(fn(), true);
+            assert.strictEqual(e.timers.length, 2);
+        });
+        check(file + ': no reload when the player is running again, or the viewer paused meanwhile', () => {
+            const a = envFor({}); make(a)(); a.state = 'Playing'; a.timers[0].fn();
+            const b = envFor({}); make(b)(); b.pbs.userPauseIntent = true; b.timers[0].fn();
+            assert.deepStrictEqual([a.tasks.length, a.logs.length, b.tasks.length, b.logs.length], [0, 0, 0, 0]);
+        });
+        check(file + ': only Ended, only within 30s after a break, never during one; never throws', () => {
+            for (const [o, why] of [[{ state: 'Idle' }, 'Idle'], [{ state: 'Playing' }, 'Playing'], [{ state: 'Buffering' }, 'Buffering'], [{ inAd: true }, 'in a break'],
+                [{ endedAt: 0 }, 'no break yet'], [{ endedAt: 500000 - 30001 }, 'over 30s after'], [{ noPlayer: true }, 'no player'], [{ state: 'throw' }, 'throws']]) {
+                const x = envFor(o);
+                assert.strictEqual(make(x)(), false, why);
+                assert.strictEqual(x.timers.length, 0, why);
+            }
+            const edge = envFor({ endedAt: 500000 - 30000 });
+            assert.strictEqual(make(edge)(), true, '30s exactly');
+        });
+        check(file + ': offline or on iOS it is still not the viewer\'s pause, with no reload scheduled', () => {
+            for (const o of [{ offline: true }, { ios: true }]) {
+                const x = envFor(o);
+                assert.strictEqual(make(x)(), true);
+                assert.strictEqual(x.timers.length, 0);
+            }
+        });
+        check(file + ': the pause listener asks it before recording user intent, after the in-break check', () => {
+            const hook = read(file).split("video.addEventListener('pause', () => {")[1].split("video.addEventListener('play'")[0];
+            const at = hook.search(/if \(restartPlayerEndedAfterBreak\(\)\) \{[^}]*return;\s*\}/);
+            assert.ok(at !== -1 && at < hook.indexOf('playerBufferState.userPauseIntent = true'));
+            assert.ok(at > hook.indexOf('isPlayerEndedInAdBreak()'));
+        });
+    }
+    check('restartPlayerEndedAfterBreak is identical in the release pair', () =>
+        assert.strictEqual(extractFunction('vaft/vaft.user.js', 'restartPlayerEndedAfterBreak'), extractFunction('vaft/vaft-ublock-origin.js', 'restartPlayerEndedAfterBreak')));
 }
 
 {
