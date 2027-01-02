@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         TwitchAdSolutions (vaft)
 // @namespace    https://github.com/ryanbr/TwitchAdSolutions
-// @version      68.5.151
+// @version      68.5.152
 // @description  Multiple solutions for blocking Twitch ads (vaft)
 // @updateURL    https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
 // @downloadURL  https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js
@@ -47,7 +47,7 @@
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 237;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 238;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -123,6 +123,7 @@
         scope.EarlyReleaseSkipReload = true;// Default on since v68.5.84 (opt out: twitchAdSolutions_earlyReleaseSkipReload=false; needs EarlyAdRelease): after a break whose main playlist was released, skip the end-of-break hard reload; the page reloads after all if playback has not resumed 4s later
         scope.BackupTokensSignedOut = true;// Default on since 68.5.126 / 715.0.87 (opt out: twitchAdSolutions_backupTokensSignedOut=false): request BACKUP stream tokens without the login (no Authorization, Client-Integrity or Client-Session-Id, and a separate random X-Device-Id), as vaft did by accident until v68.5.29. On 2026-12-09 a signed-in viewer with it on got a clean full-quality site backup at once on two breaks, each backup given its own short ad rather than the account's break; signed-in without it, every backup had the main stream's ad (#338, #370). The page's own stream and the ad-tracking events stay signed in
         scope.SignedOutDeviceID = null;// The device ID sent with signed-out backup tokens: random, made on first use, kept for the worker's lifetime like a real signed-out viewer's
+        scope.SeamlessPinnedReturn = true;// On by default (opt out: twitchAdSolutions_seamlessPinnedReturn=false): after a page-open ad served from a backup numbered without main, renumber main to follow it instead of reloading the player (68.5.152).
         scope.ReplayDuringAds = true;// On by default (opt out: twitchAdSolutions_replayDuringAds=false): during an ad, serve the replay the channel is recording, which carries no stitched ad and runs 4-15s behind live. Asked of Twitch only, signed out.
         scope.PlaylistRelay = '';// Off unless twitchAdSolutions_playlistRelay is set: address of a third-party server that opens the stream from a country without ads. It sees the viewer's IP address and the channel name.
         scope.LiveMarkerBreakEnd = true;// Default on since v68.5.76 (opt out: twitchAdSolutions_liveMarkerBreakEnd=false): count a poll as clean once Twitch's live marker proves the stitched ads are over, instead of waiting ~30s for the held ad block to age out
@@ -241,6 +242,8 @@
             LastCommittedBackupPlayerType: null,
             AllBackupsAdLadenAt: 0,
             MainHeldForAdsAt: 0,// main held through the ad because the backup on offer is a separate session numbered far behind it
+            MainSeqShift: 0,// added to main's MEDIA-SEQUENCE for the rest of the session, once main was renumbered to follow a backup numbered without it
+            PinnedReturnShift: null,// this break's shift for that, null when the break ends in the usual reload
             BackupRenumber: null,// { type, offset, pinned } of the backup renumbered into main's numbering this break (pinned: set while main listed no segment)
             Replay: { master: '', pending: null, url: '', text: '', at: 0, base: null, count: 0, grewAt: 0, failedAt: 0, retryMs: 0 },// the replay in progress served during ads (fetchReplayBackup)
             Relay: { master: '', pending: null, failedAt: 0 },// the playlist relay's stream list for this channel (fetchRelayBackup)
@@ -558,6 +561,8 @@
                     ${applyEarlyAdRelease.toString()}
                     ${reportUnmarkedAdSegments.toString()}
                     ${getPlaylistEdgeMs.toString()}
+                    ${getMainSeqShift.toString()}
+                    ${applyMainSeqShift.toString()}
                     ${getAdMsLeft.toString()}
                     ${redactPlaylistForCapture.toString()}
                     ${capturePostPoll.toString()}
@@ -587,6 +592,7 @@
                     BackupTokensSignedOut = ${BackupTokensSignedOut};
                     PlaylistRelay = ${JSON.stringify(PlaylistRelay)};
                     ReplayDuringAds = ${ReplayDuringAds};
+                    SeamlessPinnedReturn = ${SeamlessPinnedReturn};
                     CapturePlaylists = ${CapturePlaylists};
                     ForceAccessTokenPlayerType = ${JSON.stringify(ForceAccessTokenPlayerType)};
                     GQLDeviceID = ${GQLDeviceID ? JSON.stringify(GQLDeviceID) : null};
@@ -1445,6 +1451,53 @@
         } catch {
             return null;
         }
+    }
+    // After a break served from a backup numbered without main (main listed no segment: a logged-in page-open pre-roll), main
+    // comes back numbered from its own start, several segments "behind" what the player holds, and only a reload put the
+    // player back on it. Main is renumbered instead, for the rest of the session: the shift is how far the served backup's
+    // numbers are ahead of main's for the same moment, by PROGRAM-DATE-TIME (their newest segments, at most 30s apart). Null when they cannot be lined up,
+    // when main would be numbered below 0, or when main would end over 3 segments before the backup (the player would wait).
+    // Serialized into the worker blob; never throws.
+    function getMainSeqShift(servedText, mainText) {
+        try {
+            const read = (t) => {
+                if (typeof t !== 'string') { return null; }
+                const lines = t.split('\n');
+                const segs = [];
+                let seq = NaN, at = NaN;
+                for (let i = 0; i < lines.length; i++) {
+                    const l = lines[i].trim();
+                    if (l.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+                        seq = parseInt(l.slice(22), 10);
+                    } else if (l.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                        at = Date.parse(l.slice(25));
+                    } else if (l.startsWith('#EXTINF:')) {
+                        const secs = parseFloat(l.slice(8)) || 0;
+                        segs.push({ n: seq + segs.length, start: at, secs: secs });
+                        at += secs * 1000;
+                    }
+                }
+                return Number.isFinite(seq) && segs.length ? { seq: seq, segs: segs } : null;
+            };
+            const b = read(servedText);
+            const m = read(mainText);
+            if (!b || !m) { return null; }
+            // The two newest segments, and how many segments apart they are in time: the served backup can be a few polls old,
+            // so it may share no segment with main. Same reckoning as renumberBackupPlaylist.
+            const bn = b.segs[b.segs.length - 1];
+            const mn = m.segs[m.segs.length - 1];
+            if (!Number.isFinite(bn.start) || !Number.isFinite(mn.start) || Math.abs(mn.start - bn.start) > 30000) { return null; }
+            const secs = b.segs.map((x) => x.secs).sort((x, y) => x - y)[b.segs.length >> 1] || 2;
+            const shift = bn.n + Math.round((mn.start - bn.start) / 1000 / secs) - mn.n;
+            if (m.seq + shift < 0 || mn.n + shift < bn.n - 3) { return null; }
+            return shift;
+        } catch {
+            return null;
+        }
+    }
+    function applyMainSeqShift(text, shift) {
+        if (typeof text !== 'string' || !Number.isFinite(shift) || shift === 0) { return text; }
+        return text.replace(/#EXT-X-MEDIA-SEQUENCE:(\d+)/, (all, n) => '#EXT-X-MEDIA-SEQUENCE:' + (parseInt(n, 10) + shift));
     }
     function getPlaylistEdgeMs(textStr) {
         if (typeof textStr !== 'string') { return 0; }
@@ -2652,6 +2705,8 @@
             return textStr;
         }
         streamInfo.LastSeenAt = Date.now();
+        // Main renumbered after a page-open break (see getMainSeqShift): from here on everything reads the shifted numbers.
+        textStr = applyMainSeqShift(textStr, streamInfo.MainSeqShift);
         if (HasTriggeredPlayerReload) {
             HasTriggeredPlayerReload = false;
             streamInfo.LastPlayerReload = Date.now();
@@ -4007,6 +4062,13 @@
                 // after a released main playlist, which puts the player on main's own live segments before
                 // the break ends; never on ModifiedM3U8, which only a reload undoes.
                 const endedOnMain = streamInfo.MainHeldForAdsAt > 0;// captured before the teardown zeroes it; the skipped-reload check names it
+                // A break served to its end from a clean backup numbered without main (SeamlessPinnedReturn): main can be renumbered
+                // to follow that backup instead of reloading. Not with anything blanked, not the replay (it runs behind live)
+                // and not on the AVC master, which only a reload undoes. Read by the reload branches below.
+                streamInfo.PinnedReturnShift = SeamlessPinnedReturn && EarlyReleaseSkipReload && streamInfo.BackupRenumber && streamInfo.BackupRenumber.pinned && streamInfo.BackupRenumber.type !== 'replay'
+                    && streamInfo.LastCommittedBackupPlayerType === streamInfo.BackupRenumber.type && streamInfo.LastServedBackupM3u8 && !streamInfo.IsUsingModifiedM3U8
+                    && !(streamInfo.NumStrippedAdSegments > 0) && !(streamInfo.MainHeldForAdsAt > 0) && !(streamInfo.AllBackupsAdLadenAt > 0)
+                    ? getMainSeqShift(streamInfo.LastServedBackupM3u8, textStr) : null;
                 // Numbers set while main listed no segment do not lead into main's: only a reload puts the player back on it.
                 if (streamInfo.BackupRenumber && streamInfo.BackupRenumber.pinned) { streamInfo.EarlyReleasedSources.delete('main'); }
                 const skipReloadAfterRelease = EarlyReleaseSkipReload && EarlyAdRelease && streamInfo.EarlyReleasedSources.has('main') && !streamInfo.IsUsingModifiedM3U8;
@@ -4078,7 +4140,7 @@
                         + (streamInfo.LastCommittedBackupPlayerType ? '; served from backup' : '')
                         + (streamInfo.AdSegmentsSeenThisBreak ? '' : '; any ad was client-side') + ')'
                         + ' — clearing backup'
-                        + (streamInfo.LastCommittedBackupPlayerType ? (skipReloadAfterRelease ? ', reload skipped (EarlyReleaseSkipReload)' : ', reload follows (backup was committed)')
+                        + (streamInfo.LastCommittedBackupPlayerType ? (skipReloadAfterRelease ? ', reload skipped (EarlyReleaseSkipReload)' : typeof streamInfo.PinnedReturnShift === 'number' ? ', no reload (main renumbered to follow the backup)' : ', reload follows (backup was committed)')
                             : (wasUsingModifiedM3U8 ? ', reload follows (restoring the original master)' : ' without player action')));
                     streamInfo.IsUsingModifiedM3U8 = false;
                     // Exception: if ANY backup was committed during this break (escape hatch
@@ -4093,6 +4155,11 @@
                     if (streamInfo.LastCommittedBackupPlayerType && skipReloadAfterRelease) {
                         console.log('[AD DEBUG] End-of-break reload skipped (EarlyReleaseSkipReload) — the main playlist was released this break, so the player is already on its live segments; checking playback in 4s');
                         postMessage({ key: 'EarlyReleaseReloadSkipped', backup: endedOnMain ? 'main' : (streamInfo.LastCommittedBackupPlayerType || null) });
+                    } else if (streamInfo.LastCommittedBackupPlayerType && typeof streamInfo.PinnedReturnShift === 'number') {
+                        streamInfo.MainSeqShift = (streamInfo.MainSeqShift || 0) + streamInfo.PinnedReturnShift;
+                        textStr = applyMainSeqShift(textStr, streamInfo.PinnedReturnShift);
+                        console.log('[AD DEBUG] End-of-break reload skipped — main renumbered by +' + streamInfo.PinnedReturnShift + ' to follow the ' + streamInfo.LastCommittedBackupPlayerType + ' backup, which was numbered while main listed no segment; checking playback in 4s');
+                        postMessage({ key: 'EarlyReleaseReloadSkipped', backup: streamInfo.LastCommittedBackupPlayerType });
                     } else if (streamInfo.LastCommittedBackupPlayerType) {
                         const isAutoplay = streamInfo.LastCommittedBackupPlayerType === 'autoplay';
                         // On HEVC/AV1 the codec swap's AVC master is what this reload undoes (and why the skip
@@ -6896,6 +6963,11 @@
             console.log('[AD DEBUG] Playlist relay ENABLED via localStorage — during ads the stream is requested through ' + new URL(playlistRelay.url).host + ', a third-party server that sees your IP address and the channel name');
         } else if (playlistRelay.invalid) {
             console.log('[AD DEBUG] twitchAdSolutions_playlistRelay is set to ' + JSON.stringify(lsPlaylistRelay) + ' — ignored; set it to true, or to an https address containing $channel');
+        }
+        const lsSeamlessPinnedReturn = localStorage.getItem('twitchAdSolutions_seamlessPinnedReturn');
+        if (lsSeamlessPinnedReturn === 'false') {
+            SeamlessPinnedReturn = false;
+            console.log('[AD DEBUG] Return to main without a reload DISABLED via localStorage — a page-open ad served from a backup ends in a reload');
         }
         const lsReplayDuringAds = localStorage.getItem('twitchAdSolutions_replayDuringAds');
         // On by default (68.5.148). Only the exact string 'false' turns it off; anything else is reported and leaves it on.

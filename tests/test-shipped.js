@@ -7875,6 +7875,98 @@ async function playlistRelay() {
 }
 
 {
+    console.log('--- after a page-open ad served from a backup, main is renumbered to follow it instead of reloading ---');
+    // 68.5.152. For a logged-in viewer main lists no segment during a page-open pre-roll (field capture, 2027-01-01), so the
+    // backup is numbered from main's own first number and main, back at its ad's end, restarts from 0 several segments
+    // "behind" what the player holds: until now only a hard reload put the player back on it, seen as the stream stopping
+    // and starting ~20s after every channel opened on an ad.
+    for (const file of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
+        const T0 = Date.parse('2027-01-01T23:52:54.449Z');// the served backup's #n starts at T0 + 2n seconds
+        const pl = (seq, count, firstMs, opts) => ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:' + seq].concat(
+            Array.from({ length: count }, (_, i) => (opts && opts.noPdt ? '' : '#EXT-X-PROGRAM-DATE-TIME:' + new Date(firstMs + i * 2000).toISOString() + '\n') + '#EXTINF:2.000,live\nhttps://x/' + (seq + i) + '.mp4')).join('\n') + '\n';
+        const served = (seq, count) => pl(seq, count, T0 + seq * 2000);
+        const mainAt = Date.parse('2027-01-01T23:53:10.449Z');// the capture: main's #0 starts at the ad's end
+        const shift = (a, b) => new Function(extractFunction(file, 'getMainSeqShift') + '\nreturn getMainSeqShift;')()(a, b);
+        check(file + ': the shift is how far the backup\'s numbers are ahead of main\'s for the same moment', () => {
+            assert.strictEqual(shift(served(9, 15), pl(0, 15, mainAt)), 8);
+            assert.strictEqual(shift(served(9, 15), pl(0, 15, mainAt + 800)), 8, 'sessions 0.8s apart');
+            assert.strictEqual(shift(served(12, 12), pl(0, 15, mainAt)), 8, 'main\'s first segments older than the backup\'s window');
+            assert.strictEqual(shift(served(0, 15), pl(0, 15, T0)), 0, 'already in step');
+            // Firefox bench, 2027-01-02 (kamet0, main made to look logged in): the last backup served was three polls old,
+            // #6-#19 ending with a segment at 00:27:21.489 + 34s, and main listed #0-#2 from 1.235s after that segment's start.
+            const staleT = Date.parse('2027-01-02T00:27:55.489Z');
+            assert.strictEqual(shift(pl(6, 14, staleT), pl(0, 3, staleT + 13 * 2000 + 1235)), 20, 'no segment in common: counted on from the backup\'s newest');
+        });
+        check(file + ': null when the two cannot be lined up, or main would leave the player waiting; never throws', () => {
+            assert.strictEqual(shift(served(14, 15), pl(0, 15, mainAt)), null, 'main ends 6 segments before the backup');
+            assert.strictEqual(shift(served(9, 15), pl(0, 15, mainAt + 600000)), null, 'no common moment');
+            assert.strictEqual(shift(served(9, 15), pl(0, 15, mainAt, { noPdt: true })), null);
+            assert.strictEqual(shift(served(2, 30), pl(0, 15, T0 - 16000)), null, 'main would be numbered below 0');
+            for (const bad of [[null, pl(0, 3, mainAt)], [served(9, 3), undefined], ['', ''], ['#EXTM3U', '#EXTM3U']]) { assert.strictEqual(shift(bad[0], bad[1]), null); }
+        });
+        const apply = (t, n) => new Function(extractFunction(file, 'applyMainSeqShift') + '\nreturn applyMainSeqShift;')()(t, n);
+        check(file + ': the shift moves MEDIA-SEQUENCE only; none leaves the text as it is', () => {
+            const t = pl(15, 3, mainAt);
+            assert.strictEqual(apply(t, 8), t.replace('#EXT-X-MEDIA-SEQUENCE:15', '#EXT-X-MEDIA-SEQUENCE:23'));
+            for (const n of [0, undefined, null, NaN]) { assert.strictEqual(apply(t, n), t); }
+            assert.strictEqual(apply(undefined, 8), undefined);
+        });
+        check(file + ': every later main playlist is shifted on its way in, before anything reads it', () => {
+            const src = extractFunction(file, 'processM3U8');
+            const at = src.indexOf('textStr = applyMainSeqShift(textStr, streamInfo.MainSeqShift);');
+            assert.ok(at !== -1 && at < src.indexOf('streamInfo.HasCheckedUnknownTags') && at > src.indexOf('if (!streamInfo) {'));
+        });
+        check(file + ': at the end of such a break the shift is taken from the last served backup and main, only for a clean, unstripped, non-replay break', () => {
+            const src = extractFunction(file, 'processM3U8');
+            const from = src.indexOf('streamInfo.PinnedReturnShift = SeamlessPinnedReturn');
+            const to = src.indexOf('// Numbers set while main listed no segment', from);
+            assert.ok(from !== -1 && to > from, 'block not found');
+            const run = (over, flags) => {
+                const si = Object.assign({ BackupRenumber: { type: 'site', offset: 3000, pinned: true }, LastCommittedBackupPlayerType: 'site', LastServedBackupM3u8: 'S', IsUsingModifiedM3U8: false, NumStrippedAdSegments: 0, MainHeldForAdsAt: 0, AllBackupsAdLadenAt: 0, PinnedReturnShift: 5 }, over || {});
+                const f = Object.assign({ seamless: true, skip: true }, flags || {});
+                new Function('streamInfo', 'SeamlessPinnedReturn', 'EarlyReleaseSkipReload', 'getMainSeqShift', 'textStr', src.slice(from, to))(si, f.seamless, f.skip, (a, b) => (a === 'S' && b === 'M' ? 8 : null), 'M');
+                return si.PinnedReturnShift;
+            };
+            assert.strictEqual(run(), 8);
+            for (const [over, flags, why] of [[{ BackupRenumber: { type: 'site', offset: 1, pinned: false } }, null, 'not numbered apart'], [{ BackupRenumber: null }, null, 'no renumbering'],
+                [{ BackupRenumber: { type: 'replay', offset: 0, pinned: true }, LastCommittedBackupPlayerType: 'replay' }, null, 'the replay runs behind live'], [{ IsUsingModifiedM3U8: true }, null, 'the AVC master needs the reload'],
+                [{ NumStrippedAdSegments: 3 }, null, 'blanked segments in the buffer'], [{ MainHeldForAdsAt: 9 }, null, 'main held'], [{ AllBackupsAdLadenAt: 9 }, null, 'an ad-laden backup'],
+                [{ LastServedBackupM3u8: null }, null, 'nothing served'], [{ LastCommittedBackupPlayerType: 'embed' }, null, 'another type committed'], [null, { seamless: false }, 'turned off'], [null, { skip: false }, 'reload skipping off']]) {
+                assert.strictEqual(run(over, flags), null, why);
+            }
+        });
+        check(file + ': then main is renumbered from that poll on and the reload gives way to the 4s playback check', () => {
+            const src = extractFunction(file, 'processM3U8');
+            const head = "} else if (streamInfo.LastCommittedBackupPlayerType && typeof streamInfo.PinnedReturnShift === 'number') {";
+            const from = src.indexOf(head);
+            const to = src.indexOf('} else if (streamInfo.LastCommittedBackupPlayerType) {', from);
+            assert.ok(from !== -1 && to > from, 'branch not found');
+            assert.ok(from > src.indexOf("if (streamInfo.LastCommittedBackupPlayerType && skipReloadAfterRelease) {"), 'after the early-release skip');
+            const si = { MainSeqShift: 2, PinnedReturnShift: 8, LastCommittedBackupPlayerType: 'site' };
+            const posted = [], logs = [];
+            const out = new Function('streamInfo', 'textStr', 'applyMainSeqShift', 'postMessage', 'console', src.slice(from + head.length, to) + '\nreturn textStr;')(
+                si, 'MAIN', (t, n) => t + '+' + n, (m) => posted.push(m), { log: (m) => logs.push(String(m)) });
+            assert.strictEqual(si.MainSeqShift, 10, 'added to an earlier shift');
+            assert.strictEqual(out, 'MAIN+8', 'this poll\'s main too');
+            assert.deepStrictEqual(posted, [{ key: 'EarlyReleaseReloadSkipped', backup: 'site' }]);
+            assert.strictEqual(logs.length, 1);
+            assert.ok(/^\[AD DEBUG\] End-of-break reload skipped — main renumbered by \+8 to follow the site backup/.test(logs[0]), logs[0]);
+        });
+        check(file + ': both helpers are in the worker, the fields are declared, and the option is wired; only the exact string false turns it off', () => {
+            const src = read(file);
+            assert.ok(src.includes('${getMainSeqShift.toString()}') && src.includes('${applyMainSeqShift.toString()}'));
+            const fields = extractFunction(file, 'createStreamInfo');
+            assert.ok(/MainSeqShift: 0,/.test(fields) && /PinnedReturnShift: null,/.test(fields));
+            assert.ok(/scope\.SeamlessPinnedReturn = true;/.test(src) && src.includes('SeamlessPinnedReturn = ${SeamlessPinnedReturn};'));
+            assert.ok(/localStorage\.getItem\('twitchAdSolutions_seamlessPinnedReturn'\)/.test(src) && /lsSeamlessPinnedReturn === 'false'\) \{\s*SeamlessPinnedReturn = false;/.test(src));
+        });
+    }
+    check('the renumbering helpers are identical in the release pair', () => {
+        for (const fn of ['getMainSeqShift', 'applyMainSeqShift']) { assert.strictEqual(extractFunction('vaft/vaft.user.js', fn), extractFunction('vaft/vaft-ublock-origin.js', fn), fn); }
+    });
+}
+
+{
     console.log('--- Twitch\'s own ad label left on the player after a blocked break is hidden ---');
     // 68.5.150. Firefox bench, 2027-01-02: 12s after a break the player still showed "Publicité (0:07)" over live video.
     for (const file of ['vaft/vaft.user.js', 'vaft/vaft-ublock-origin.js']) {
